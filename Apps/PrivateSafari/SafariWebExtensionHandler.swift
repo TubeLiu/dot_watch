@@ -19,16 +19,16 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         }
         let reply = ReplyContext(context)
         Task {
-            var paso = "buscar tu Dot"
+            var paso = "查找你的 Dot"
             do {
                 // Server authentication, Dot discovery and conversation validation
                 // establish actual access; locally decoded JWT claims are only a
                 // routing hint. This does not start voice or alter a conversation.
                 let http = DotHTTPClient(credentials: transfer.credentials)
                 let dot = try await http.discover()
-                paso = "verificar la conversación de tu Dot"
+                paso = "验证你的 Dot 对话"
                 try await http.verifyThread(dot)
-                paso = "guardar la vinculación local"
+                paso = "在本机保存连接信息"
                 try await BrowserStagingWorker.shared.stage(transfer)
                 reply.complete(code: "ready")
             } catch {
@@ -40,16 +40,16 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
 
     private static func detalle(seguroPara error: any Error, paso: String) -> String {
         // Nunca devuelve descripciones de errores de red, direcciones ni contenido del servidor.
-        let mensaje = "La prueba falló al \(paso)."
+        let mensaje = "未能\(paso)。"
         switch error as? DotError {
-        case .http(let codigo): return "\(mensaje) El servicio devolvió HTTP \(codigo)."
-        case .invalidCredentials: return "\(mensaje) La sesión no es válida para esta operación."
-        case .invalidResponse: return "\(mensaje) La respuesta del servicio no tiene el formato esperado."
-        case .unavailable: return "\(mensaje) El servicio no indicó un Dot disponible para esta cuenta."
-        case .identityMismatch: return "\(mensaje) El servicio devolvió una conversación distinta de la esperada."
+        case .http(let codigo): return "\(mensaje) 服务返回 HTTP \(codigo)。"
+        case .invalidCredentials: return "\(mensaje) 当前登录会话无法完成此操作。"
+        case .invalidResponse: return "\(mensaje) 服务返回了无法识别的内容。"
+        case .unavailable: return "\(mensaje) 该账号没有可用的 Dot。"
+        case .identityMismatch: return "\(mensaje) 服务返回的对话与预期不符。"
         default:
             if let errorDeRed = error as? URLError {
-                return "\(mensaje) Error de conexión \(errorDeRed.errorCode)."
+                return "\(mensaje) 网络连接错误（\(errorDeRed.errorCode)）。"
             }
             return mensaje
         }

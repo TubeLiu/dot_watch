@@ -10,22 +10,22 @@ public enum DotError: Error, Sendable, Equatable, CustomStringConvertible {
 
     public var description: String {
         switch self {
-        case .invalidCredentials: "ChatGPT credentials are missing or invalid."
-        case .invalidResponse: "The service returned an unrecognized response."
-        case .unavailable: "The primary Dot is unavailable."
-        case .identityMismatch: "Dot and conversation identity could not be verified."
-        case .unsafeURL: "The request failed the endpoint safety check."
-        case .http(let status): "The service returned HTTP \(status)."
-        case .rpc(let code): "The service returned RPC error \(code)."
-        case .timeout: "The operation timed out."
-        case .disconnected: "The connection ended."
-        case .unsupportedRequest: "An interaction requires the official ChatGPT client."
-        case .invalidAudio: "Audio must be mono PCM16 WAV at 24 kHz."
-        case .snapshotMismatch: "The downloaded character does not match its published hash."
-        case .fileExists: "The output already exists; choose a fresh path."
-        case .callAlreadyActive: "A voice connection is already starting or active."
-        case .callNotActive: "This voice connection is no longer active."
-        case .accountChangeRequiresSignOut: "Sign out before connecting a different account."
+        case .invalidCredentials: "ChatGPT 登录信息缺失或已失效。"
+        case .invalidResponse: "无法识别服务返回的内容。"
+        case .unavailable: "你的主要 Dot 暂时不可用。"
+        case .identityMismatch: "无法验证 Dot 和对话是否匹配。"
+        case .unsafeURL: "请求未通过服务地址安全检查。"
+        case .http(let status): "服务返回 HTTP \(status)。"
+        case .rpc(let code): "服务返回 RPC 错误 \(code)。"
+        case .timeout: "操作超时。"
+        case .disconnected: "连接已结束。"
+        case .unsupportedRequest: "此操作需要使用官方 ChatGPT 应用。"
+        case .invalidAudio: "音频必须为 24 kHz 的单声道 PCM16 WAV 文件。"
+        case .snapshotMismatch: "下载的头像未通过完整性校验。"
+        case .fileExists: "文件已存在，请选择其他保存位置。"
+        case .callAlreadyActive: "语音正在连接或已接通。"
+        case .callNotActive: "此语音连接已结束。"
+        case .accountChangeRequiresSignOut: "连接其他账号前，请先退出登录。"
         }
     }
 }

@@ -750,9 +750,10 @@
 				};
 			};
 			buildConfigurationList = 18DFA76716CD06B3DF9E0528 /* Build configuration list for PBXProject "DotWatch" */;
-			developmentRegion = en;
+			developmentRegion = "zh-Hans";
 			hasScannedForEncodings = 0;
 			knownRegions = (
+				"zh-Hans",
 				Base,
 				en,
 			);

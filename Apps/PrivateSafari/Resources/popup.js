@@ -31,31 +31,31 @@ const connect = document.getElementById("connect");
 const status = document.getElementById("status");
 const returnLink = document.getElementById("return");
 const messages = {
-  wrong_site: "Open chatgpt.com in this Safari tab, sign in as yourself, then try again.",
-  sign_in_first: "Sign in to ChatGPT in this Safari tab, then try again.",
-  unsupported_session: "This browser session format is not supported by the private setup yet.",
-  sign_out_first: "Sign out in the Dot app before connecting a different account.",
-  access_unavailable: "Dot no pudo completar la vinculación. La extensión no guardó el inicio de sesión.",
-  invalid_session: "The sign-in could not be transferred. Please try again."
+  wrong_site: "请在此 Safari 标签页中打开 chatgpt.com，登录自己的账号后重试。",
+  sign_in_first: "请在此 Safari 标签页中登录 ChatGPT 后重试。",
+  unsupported_session: "暂不支持此浏览器的登录会话格式。",
+  sign_out_first: "请先在 Dot 中退出登录，再连接其他账号。",
+  access_unavailable: "Dot 连接失败，扩展未保存登录信息。",
+  invalid_session: "登录信息传输失败，请重试。"
 };
 
 connect.addEventListener("click", async () => {
   connect.disabled = true;
-  status.textContent = "Checking your signed-in account…";
+  status.textContent = "正在核对登录账号…";
   try {
     const [tab] = await browser.tabs.query({active: true, currentWindow: true});
     if (!tab || new URL(tab.url).origin !== "https://chatgpt.com") throw {code: "wrong_site"};
     const results = await browser.scripting.executeScript({target: {tabId: tab.id, frameIds: [0]}, func: readOwnSession, world: "ISOLATED"});
     const result = results?.[0]?.result;
     if (!result?.credentials) throw {code: result?.error ?? "invalid_session"};
-    status.textContent = "Checking access to your Dot…";
+    status.textContent = "正在确认 Dot 的访问权限…";
     const response = await browser.runtime.sendNativeMessage("dev.dotwatch.app", {operation: "connect", credentials: result.credentials});
     // Never put the token in a URL, DOM, console, storage API or error message.
     if (response?.ok !== true) throw {code: response?.code ?? "invalid_session", detalle: response?.detalle};
-    status.textContent = "Ready. Return to Dot to save this sign-in in Keychain and see your character.";
+    status.textContent = "已验证。返回 Dot 后，应用会将登录信息存入钥匙串并显示你的头像。";
     returnLink.hidden = false;
   } catch (error) {
-    const mensaje = messages[error?.code] ?? "Private setup could not finish. Please try again.";
+    const mensaje = messages[error?.code] ?? "未能完成设置，请重试。";
     status.textContent = typeof error?.detalle === "string" && error.code === "access_unavailable"
       ? `${mensaje} ${error.detalle}`
       : mensaje;

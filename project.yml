@@ -1,5 +1,6 @@
 name: DotWatch
 options:
+  developmentLanguage: zh-Hans
   bundleIdPrefix: dev.dotwatch
   deploymentTarget:
     iOS: '26.4'
@@ -89,7 +90,7 @@ targetTemplates:
         CFBundleURLTypes:
           - CFBundleURLName: dev.dotwatch.app.auth
             CFBundleURLSchemes: [dev.dotwatch.app.auth]
-        NSMicrophoneUsageDescription: Speak with your existing ChatGPT Dot.
+        NSMicrophoneUsageDescription: 使用麦克风与你的 ChatGPT 智能伙伴 Dot 通话。
         UIBackgroundModes: [audio]
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
@@ -194,7 +195,7 @@ targets:
     info:
       path: Apps/PrivateSafari/Info.plist
       properties:
-        CFBundleDisplayName: Dot Private Sign-in
+        CFBundleDisplayName: Dot 账号连接
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         CFBundleShortVersionString: $(MARKETING_VERSION)
         NSExtension:

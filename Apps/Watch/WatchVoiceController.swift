@@ -45,7 +45,7 @@ private final class WatchVoiceInbox: Sendable {
 }
 
 @MainActor final class WatchVoiceController: ObservableObject {
-    @Published private(set) var message = "Listo para llamar."
+    @Published private(set) var message = "可以呼叫了"
     @Published private(set) var busy = false
     @Published private(set) var active = false
     @Published private(set) var muted = false
@@ -114,7 +114,7 @@ private final class WatchVoiceInbox: Sendable {
 
     func start(pairing: CharacterPairing?) {
         guard !busy else { return }
-        guard let pairing, pairing.appearance != nil else { message = "Actualiza Dot desde el iPhone."; return }
+        guard let pairing, pairing.appearance != nil else { message = "请在 iPhone 上刷新 Dot。"; return }
         let credentials: ChatGPTCredentials
         let pendingRelease: Bool
         do {
@@ -124,7 +124,7 @@ private final class WatchVoiceInbox: Sendable {
             credentials = try value.checked()
             credentialsStored = true
             pendingRelease = try PrivateWatchKeychain.journal() != nil
-        } catch { message = "Abre Dot en el iPhone y vincula el reloj."; return }
+        } catch { message = "请在 iPhone 上打开 Dot 并连接手表。"; return }
         let id = UUID()
         sessionID = id; self.pairing = pairing
         busy = true; active = false; muted = false; stopped = false; connected = false
@@ -138,7 +138,7 @@ private final class WatchVoiceInbox: Sendable {
         audio.onStartupStep = { [weak self] in self?.save() }
         let inbox = WatchVoiceInbox()
         self.inbox = inbox
-        checkpoint("preparing", message: "Llamando a Dot…")
+        checkpoint("preparing", message: "正在呼叫 Dot…")
         operation = Task { [weak self] in
             guard let self else { return }
             defer { self.operation = nil }
@@ -150,14 +150,14 @@ private final class WatchVoiceInbox: Sendable {
                 if pendingRelease {
                     // Una llamada anterior quedó abierta en el servidor: se cierra antes y,
                     // si no se puede, se olvida para que el reloj nunca quede bloqueado.
-                    self.checkpoint("previous_release", message: "Cerrando la llamada anterior…")
+                    self.checkpoint("previous_release", message: "正在结束上次通话…")
                     do { try await self.releaseServer(); self.releaseAttempts.append("previous:ok") }
                     catch {
                         self.releaseAttempts.append("previous:" + Self.failureCode(error))
                         try? PrivateWatchKeychain.saveJournal(nil); self.api = nil
                     }
                     try self.checkRunning(id)
-                    self.checkpoint("preparing", message: "Llamando a Dot…")
+                    self.checkpoint("preparing", message: "正在呼叫 Dot…")
                 }
                 // watchOS solo deja usar UDP durante una llamada CallKit (Apple TN3135).
                 try await self.callKit.start()
@@ -165,13 +165,13 @@ private final class WatchVoiceInbox: Sendable {
                 try await self.audio.prepare(systemSession: true)
                 try self.checkRunning(id)
                 try self.audio.startMuted()
-                self.checkpoint("certificate", message: "Preparando la conexión segura…")
+                self.checkpoint("certificate", message: "正在建立安全连接…")
                 let link = try await linkTask.value
                 try self.checkRunning(id)
                 self.link = link
                 link.setHandlers(audio: { @Sendable packet in inbox.audio(packet) },
                                  event: { @Sendable data in inbox.event(data) })
-                self.checkpoint("signaling", message: "Conectando con Dot…")
+                self.checkpoint("signaling", message: "正在连接 Dot…")
                 let http = DotHTTPClient(credentials: credentials)
                 let dot = try await http.discover()
                 try self.checkRunning(id)
@@ -193,7 +193,7 @@ private final class WatchVoiceInbox: Sendable {
                 // Como el iPhone: la conexión de audio (ICE y DTLS) negocia mientras
                 // se engancha la llamada. El servidor no conoce la dirección del
                 // reloj hasta recibir sus comprobaciones ICE, y «attach» la espera.
-                self.checkpoint("transport", message: "Conectando el audio…")
+                self.checkpoint("transport", message: "正在连接音频…")
                 let transport = Task.detached(priority: .userInitiated) { try await link.connect() }
                 do { try await api.attach(call) } catch { transport.cancel(); throw error }
                 try self.checkRunning(id)
@@ -203,7 +203,7 @@ private final class WatchVoiceInbox: Sendable {
                 try self.audio.enable(muted: false)
                 self.active = true
                 self.callKit.connected()
-                self.checkpoint("active", message: "Escuchando")
+                self.checkpoint("active", message: "正在听")
                 self.startStreaming(id)
             } catch {
                 if !self.stopped {
@@ -223,14 +223,14 @@ private final class WatchVoiceInbox: Sendable {
     func toggleMute() {
         guard active else { return }
         muted.toggle(); audio.setMuted(muted)
-        message = muted ? "Micrófono silenciado" : "Escuchando"
+        message = muted ? "麦克风已静音" : "正在听"
     }
 
     /// Silencio pedido desde la pantalla de llamada del sistema.
     private func applyMute(_ value: Bool) {
         guard active, muted != value else { return }
         muted = value; audio.setMuted(value)
-        message = value ? "Micrófono silenciado" : "Escuchando"
+        message = value ? "麦克风已静音" : "正在听"
     }
 
     func receive(_ request: VoiceControl, reply: VoiceControlReply) async {
@@ -241,13 +241,13 @@ private final class WatchVoiceInbox: Sendable {
     func end(reason: String = "user", preserveMessage: Bool = false) {
         guard let id = sessionID else { return }
         stopLocal(reason: reason)
-        if !preserveMessage { message = "Colgando…" }
+        if !preserveMessage { message = "正在挂断…" }
         guard cleanup == nil else { return }
         cleanup = Task { [weak self] in
             guard let self else { return }
             defer { self.cleanup = nil }
             await self.operation?.value
-            guard self.audio.close() else { self.message = "Vuelve a tocar Colgar para cerrar el audio."; self.save(); return }
+            guard self.audio.close() else { self.message = "请再次轻点「挂断」以关闭音频。"; self.save(); return }
             await self.callKit.finish()
             // Avisar al servidor de que se cuelga. Si la red falla un momento (por ejemplo,
             // porque una llamada del iPhone acaba de quitarle el audio al reloj), se reintenta
@@ -261,7 +261,7 @@ private final class WatchVoiceInbox: Sendable {
             if self.sessionID == id {
                 self.lastClosedID = id; self.sessionID = nil; self.pairing = nil; self.busy = false
                 self.phase = "idle"
-                if !preserveMessage { self.message = "Llamada terminada." }
+                if !preserveMessage { self.message = "通话已结束" }
                 self.save()
             }
         }
@@ -366,11 +366,11 @@ private final class WatchVoiceInbox: Sendable {
         if transcript.consume(value) { transcriptDirty = true; storeConversation() }
         switch type {
         case "input_audio_buffer.speech_started":
-            if !muted { message = "Escuchando"; audio.interruptPlayback(); return true }
-        case "response.created": if !muted { message = "Pensando" }
-        case "response.audio_transcript.delta", "response.output_audio_transcript.delta": outputEvents += 1; if !muted { message = "Hablando" }
+            if !muted { message = "正在听"; audio.interruptPlayback(); return true }
+        case "response.created": if !muted { message = "正在思考" }
+        case "response.audio_transcript.delta", "response.output_audio_transcript.delta": outputEvents += 1; if !muted { message = "正在说话" }
         case "conversation.item.input_audio_transcription.completed": inputEvents += 1
-        case "response.done": if !muted { message = "Escuchando" }
+        case "response.done": if !muted { message = "正在听" }
         case "error": end(reason: "service_error")
         default: break // No tool execution or approval substitution.
         }
@@ -420,14 +420,14 @@ private final class WatchVoiceInbox: Sendable {
         }
     }
     private static func safeMessage(_ error: Error) -> String {
-        if error as? WatchVoiceFailure == .permission { return "Permite el acceso al micrófono en Ajustes del reloj." }
-        if error as? DotError == .http(401) { return "La sesión ha caducado. Renuévala en Safari del iPhone y vuelve a vincular." }
-        if error as? DotError == .identityMismatch { return "Tu Dot ha cambiado. Actualízalo y vuelve a vincular." }
+        if error as? WatchVoiceFailure == .permission { return "请在手表的「设置」中允许 Dot 使用麦克风。" }
+        if error as? DotError == .http(401) { return "登录已过期。请在 iPhone 的 Safari 中重新登录，再连接手表。" }
+        if error as? DotError == .identityMismatch { return "你的 Dot 已更改。请刷新后重新连接。" }
         switch error as? VoiceControlError {
-        case .setupNeeded: return "Abre Dot en el iPhone y termina de iniciar sesión."
-        case .pairingMismatch: return "Actualiza Dot desde el iPhone y vuelve a intentarlo."
-        case .busy: return "Cuelga la llamada de Dot en el iPhone."
-        default: return "No se pudo conectar la llamada. Comprueba el wifi o los datos del reloj."
+        case .setupNeeded: return "请在 iPhone 上打开 Dot 并完成登录。"
+        case .pairingMismatch: return "请在 iPhone 上刷新 Dot 后重试。"
+        case .busy: return "请先挂断 iPhone 上的 Dot 通话。"
+        default: return "未能接通。请检查手表的无线局域网或蜂窝网络。"
         }
     }
     private static func failureCode(_ error: Error) -> String {
@@ -784,7 +784,7 @@ struct DotTranscriptCollector {
 @MainActor final class WatchCallHistory: ObservableObject {
     static let shared = WatchCallHistory()
     @Published private(set) var conversations: [DotConversation] = []
-    private let directory = URL.applicationSupportDirectory.appendingPathComponent("Conversaciones", isDirectory: true)
+    private let directory = URL.applicationSupportDirectory.appendingPathComponent("通话记录", isDirectory: true)
     private static let limit = 100
 
     private init() { load() }

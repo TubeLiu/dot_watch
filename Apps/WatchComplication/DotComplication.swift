@@ -61,7 +61,7 @@ private struct DotComplicationView: View {
                     DrawnDot().frame(width: 44, height: 44)
                     VStack(alignment: .leading) {
                         Text("Dot").font(.headline)
-                        Text("Hablar con Dot").font(.caption)
+                        Text("呼叫 Dot").font(.caption)
                     }
                 }
             case .accessoryCorner:
@@ -72,7 +72,7 @@ private struct DotComplicationView: View {
         }
         .containerBackground(.clear, for: .widget)
         .widgetURL(URL(string: "dotwatch://call"))
-        .accessibilityLabel("Llamar a Dot")
+        .accessibilityLabel("呼叫 Dot")
     }
 }
 
@@ -80,7 +80,7 @@ private struct DotComplicationView: View {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: "DotLauncher", provider: DotProvider()) { _ in DotComplicationView() }
             .configurationDisplayName("Dot")
-            .description("Llama a Dot al tocarla.")
+            .description("轻点表盘图标即可呼叫 Dot。")
             .supportedFamilies([.accessoryCircular, .accessoryCorner, .accessoryInline, .accessoryRectangular])
     }
 }

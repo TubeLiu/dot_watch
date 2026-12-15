@@ -153,11 +153,11 @@ extension DotVoiceMedia {
             pendingSurface = nil
             state = .blocked(surface)
             operation = nil
-            onError?("Audio is off. The previous connection could not be released; retry End before starting again.")
+            onError?("音频已关闭，上次连接尚未释放。请再次轻点「挂断」后再拨打。")
         }
     }
 
     private static func safeMessage(_ error: any Error) -> String {
-        (error as? DotError)?.description ?? "Voice could not connect. Please try again."
+        (error as? DotError)?.description ?? "语音连接失败，请重试。"
     }
 }

@@ -26,8 +26,8 @@ extension PhoneModel: CarPlaySessionOwner {
         carPlayTemplateAccepted = templateAccepted
         saveDiagnostics()
     }
-    @Published private(set) var activity = "Ready"
-    @Published private(set) var watchStatus = "Watch setup pending"
+    @Published private(set) var activity = "已就绪"
+    @Published private(set) var watchStatus = "手表待配对"
     @Published var message: String?
     private var http: DotHTTPClient?
     private var dot: DotIdentity?
@@ -49,8 +49,8 @@ extension PhoneModel: CarPlaySessionOwner {
         if ReadmeDemo.enabled {
             character = UIImage(named: "ReadmeDemoDot")
             configured = true
-            message = "Simulator preview · demo artwork"
-            watchStatus = "Demo preview · no account connected"
+            message = "模拟器预览 · 演示头像"
+            watchStatus = "演示模式 · 未连接账号"
             return
         }
         watchBridge.onStatus = { [weak self] in self?.watchStatus = $0 }
@@ -95,7 +95,7 @@ extension PhoneModel: CarPlaySessionOwner {
             guard let credentials = try CredentialStore.read() else {
                 privateCredentialsCached = false
                 try watchBridge.clear()
-                message = browserSetupAvailable ? "Sign in to your own ChatGPT account in Safari, then connect it to Dot." : "Connect to your Mac to finish this diagnostic build’s sign-in."
+                message = browserSetupAvailable ? "请在 Safari 中登录自己的 ChatGPT 账号，再连接 Dot。" : "请连接 Mac，完成此诊断版的登录。"
                 return
             }
             privateCredentialsCached = true
@@ -113,7 +113,7 @@ extension PhoneModel: CarPlaySessionOwner {
             let coordinator = DotSessionCoordinator(signaling: DotVoiceAPI(http: http))
             coordinator.onChange = { [weak self] value in
                 self?.state = value
-                if value == .idle { self?.activity = "Ready"; self?.level = 0 }
+                if value == .idle { self?.activity = "已就绪"; self?.level = 0 }
                 #if PERSONAL_DIAGNOSTICS
                 if value == .idle { self?.watchMedia = nil }
                 #endif
@@ -145,17 +145,17 @@ extension PhoneModel: CarPlaySessionOwner {
                     let hash = DotHTTPClient.sha256(data)
                     try cache.save(data, dot: dot, expectedHash: hash, version: hash)
                     character = image
-                    message = "Dot está conectado. Se muestra una imagen de reserva."
+                    message = "已连接 Dot，正在显示备用头像。"
                 }
                 syncCharacter(cache)
-            } catch { setupFailure = safeFailure(error); message = "Dot is connected, but its appearance could not refresh." }
+            } catch { setupFailure = safeFailure(error); message = "已连接 Dot，暂时无法刷新头像。" }
             setupStep = "ready"
             #else
             configured = false
             character = nil
             try CharacterCache.clearAll()
             try watchBridge.clear()
-            message = identity == nil ? "Connect your OpenAI account to get started." : "You’re signed in. Dot access is awaiting OpenAI availability."
+            message = identity == nil ? "请先连接你的 OpenAI 账号。" : "已登录，正在等待 OpenAI 开通 Dot 访问权限。"
             #endif
         } catch {
             setupFailure = safeFailure(error)
@@ -163,9 +163,9 @@ extension PhoneModel: CarPlaySessionOwner {
             dot = nil
             coordinator = nil
             if (error as? DotError) == .http(401) {
-                message = browserSetupAvailable ? "Your private sign-in needs renewal. Sign in again using Safari setup." : "Your private sign-in needs renewal. Renew it on your Mac, then connect this phone again."
+                message = browserSetupAvailable ? "登录已过期，请通过 Safari 重新登录。" : "登录已过期，请先在 Mac 上重新登录，再连接此 iPhone。"
             } else {
-                message = (error as? DotError)?.description ?? "Setup could not finish. Please reconnect."
+                message = (error as? DotError)?.description ?? "设置未完成，请重新连接。"
             }
         }
     }
@@ -200,9 +200,9 @@ extension PhoneModel: CarPlaySessionOwner {
             let identity = try await signInPresenter.signIn(configuration: configuration)
             try IdentityStore.save(identity)
             self.identity = identity
-            message = "You’re signed in. Dot access is awaiting OpenAI availability."
+            message = "已登录，正在等待 OpenAI 开通 Dot 访问权限。"
         } catch {
-            message = (error as? SignInError) == .denied ? "Sign-in was cancelled." : "OpenAI sign-in could not finish. Please try again."
+            message = (error as? SignInError) == .denied ? "已取消登录。" : "未能登录 OpenAI，请重试。"
         }
     }
 
@@ -210,12 +210,12 @@ extension PhoneModel: CarPlaySessionOwner {
         guard configured, !busy, let dot, let coordinator else { return }
         if surface == .carPlay {
             guard AVAudioApplication.shared.recordPermission == .granted else {
-                message = "Allow microphone access in Dot on your iPhone."
+                message = "请允许 iPhone 上的 Dot 使用麦克风。"
                 return
             }
         } else {
             guard await AVAudioApplication.requestRecordPermission() else {
-                message = "Allow microphone access in iPhone Settings to speak with Dot."
+                message = "请在 iPhone 的「设置」中允许 Dot 使用麦克风。"
                 return
             }
         }
@@ -225,7 +225,7 @@ extension PhoneModel: CarPlaySessionOwner {
         do { try await reclaimWatch() }
         catch {
             busy = false
-            message = "Watch owns voice. Open Dot on your Watch to release it, then retry."
+            message = "手表正在使用语音功能，请先在手表上结束通话。"
             return
         }
         busy = false
@@ -238,12 +238,12 @@ extension PhoneModel: CarPlaySessionOwner {
             media.onLevel = { [weak self] value in self?.level = value }
             media.onEvent = { [weak self] event in
                 switch event {
-                case .turnCreated: self?.activity = "Thinking"
-                case .turnDone: self?.activity = "Listening"
-                case .outputTranscript: self?.activity = "Speaking"; self?.outputEvents += 1
-                case .inputTranscript: self?.activity = "Listening"; self?.inputEvents += 1
-                case .sessionStarted: self?.activity = "Listening"
-                case .serviceError: self?.message = "Dot reported a voice error."; self?.end()
+                case .turnCreated: self?.activity = "正在思考"
+                case .turnDone: self?.activity = "正在听"
+                case .outputTranscript: self?.activity = "正在说话"; self?.outputEvents += 1
+                case .inputTranscript: self?.activity = "正在听"; self?.inputEvents += 1
+                case .sessionStarted: self?.activity = "正在听"
+                case .serviceError: self?.message = "Dot 语音服务出错。"; self?.end()
                 default: break
                 }
                 // No response text, approval payload, or tool request is executed here.
@@ -287,7 +287,7 @@ extension PhoneModel: CarPlaySessionOwner {
             let envelope = try PrivateWatchEnvelope.seal(credentials, for: grant)
             // Persist ownership BEFORE delivery, including timeout/lost-reply cases.
             try PrivateWatchKeychain.save(PrivateWatchRecord(grant: grant, credential: nil))
-            watchStatus = "Watch owns voice · phone may stay locked"
+            watchStatus = "语音已转到手表，可以锁定 iPhone"
             reply.send(PrivateWatchMessage(.grant, requestID: request.requestID, grant: grant, envelope: envelope))
         } catch {
             reply.send(PrivateWatchMessage(.failed, requestID: request.requestID, error: (error as? PrivateWatchError) ?? .setup))
@@ -300,7 +300,7 @@ extension PhoneModel: CarPlaySessionOwner {
         let reply = try await PrivateWatchChannel.send(PrivateWatchMessage(.revoke, grant: revoked))
         guard reply.kind == .ack, reply.grant == revoked else { throw PrivateWatchError.release }
         try PrivateWatchKeychain.save(PrivateWatchRecord(grant: revoked, credential: nil))
-        watchStatus = "Voice moved to iPhone · sync sign-in to use Watch again"
+        watchStatus = "语音已转到 iPhone，重新同步登录后可在手表上通话"
     }
 
     private func receiveWatchControl(_ request: VoiceControl, reply: VoiceControlReply) async {
@@ -377,23 +377,23 @@ extension PhoneModel: CarPlaySessionOwner {
             inputEvents = 0; outputEvents = 0
             try CharacterCache.clearAll()
             saveDiagnostics()
-        } catch { message = "Sign-out cleanup did not finish. Please try again." }
+        } catch { message = "未能清除登录信息，请重试。" }
     }
 
     var status: String {
         switch state {
-        case .idle: configured ? "Ready" : "Setup needed"
-        case .starting: "Connecting"
-        case .active(_, let muted): muted ? "Microphone muted" : activity
-        case .stopping: "Ending"
-        case .blocked: "Audio off · retry End"
+        case .idle: configured ? "已就绪" : "待设置"
+        case .starting: "正在连接"
+        case .active(_, let muted): muted ? "麦克风已静音" : activity
+        case .stopping: "正在挂断"
+        case .blocked: "音频已关闭，请再次轻点「挂断」"
         }
     }
 
     private func syncCharacter(_ cache: CharacterCache) {
         guard let (appearance, data) = cache.pairedCharacter() else { return }
         do { try watchBridge.publish(appearance, image: data) }
-        catch { watchStatus = "Dot is available on your iPhone. Character sync needs another try." }
+        catch { watchStatus = "iPhone 上的 Dot 已就绪，请重新同步手表头像。" }
     }
 
     private func safeFailure(_ error: Error) -> String {

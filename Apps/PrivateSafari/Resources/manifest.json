@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Dot Private Sign-in",
+  "name": "Dot 账号连接",
   "version": "0.1.1",
-  "description": "Connect your own signed-in ChatGPT account to your personal Dot app.",
+  "description": "将你本人的 ChatGPT 账号连接至 Dot。",
   "permissions": ["activeTab", "scripting", "nativeMessaging"],
   "host_permissions": ["https://chatgpt.com/*"],
   "action": {"default_popup": "popup.html", "default_icon": "DotIcon.png"},

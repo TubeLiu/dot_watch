@@ -4,7 +4,7 @@ import DotCompanion
 
 @MainActor final class WatchModel: NSObject, ObservableObject, WCSessionDelegate {
     @Published private(set) var character: UIImage?
-    @Published private(set) var message = "Abre Dot en el iPhone para sincronizar tu Dot."
+    @Published private(set) var message = "在 iPhone 上打开 Dot 以同步。"
     @Published private(set) var phoneReachable = false
     private var store: WatchCharacterStore?
     private let session = WCSession.default
@@ -13,14 +13,14 @@ import DotCompanion
     var voicePairing: CharacterPairing? { store?.context }
     @Published private(set) var watchSignInReady = false
     @Published private(set) var syncingSignIn = false
-    @Published private(set) var signInMessage = "Abre Dot en el iPhone para vincular el reloj."
+    @Published private(set) var signInMessage = "请在 iPhone 上打开 Dot，再连接手表。"
     #endif
 
     override init() {
         super.init()
         if ReadmeDemo.enabled {
             character = UIImage(named: "ReadmeDemoDot")
-            message = "Demostración sin cuenta"
+            message = "演示模式 · 未登录"
             return
         }
         do {
@@ -29,7 +29,7 @@ import DotCompanion
             #endif
             store = try WatchCharacterStore(directory: URL.applicationSupportDirectory.appendingPathComponent("DotCharacter", isDirectory: true))
             updateImage()
-        } catch { message = "No se pudo cargar tu Dot. Vuelve a sincronizar." }
+        } catch { message = "未能载入 Dot，请重新同步。" }
         if WCSession.isSupported() {
             session.delegate = self
             session.activate()
@@ -38,7 +38,7 @@ import DotCompanion
 
     func refresh() {
         guard session.activationState == .activated else {
-            message = "Conectando con el iPhone…"; return
+            message = "正在连接 iPhone…"; return
         }
         phoneReachable = session.isReachable
         if let context = session.receivedApplicationContext["dot-character-state"] as? Data { receive(context) }
@@ -49,12 +49,12 @@ import DotCompanion
         }
         #endif
         guard phoneReachable else {
-            message = character == nil ? "Abre Dot en el iPhone para sincronizar tu Dot." : "Mostrando tu Dot guardado. Abre Dot en el iPhone para actualizarlo."
+            message = character == nil ? "在 iPhone 上打开 Dot 以同步。" : "正在显示已保存的头像。请在 iPhone 上打开 Dot 以更新。"
             return
         }
-        message = "Sincronizando con el iPhone…"
+        message = "正在与 iPhone 同步…"
         session.sendMessageData(Data("refresh-character-v1".utf8), replyHandler: nil) { @Sendable [weak self] _ in
-            Task { @MainActor in self?.message = "Abre Dot en los dos dispositivos y vuelve a sincronizar." }
+            Task { @MainActor in self?.message = "请在两台设备上打开 Dot，再次同步。" }
         }
     }
 
@@ -70,7 +70,7 @@ import DotCompanion
             #endif
             updateImage()
         } catch PairingError.staleTransfer { /* Late context cannot undo sign-out. */ }
-        catch { message = "No se pudo sincronizar tu Dot. Vuelve a intentarlo." }
+        catch { message = "未能同步 Dot，请重试。" }
     }
 
     private func receive(image: Data, state: Data) {
@@ -79,7 +79,7 @@ import DotCompanion
             try store.receiveImage(image, state: CharacterPairing.decode(state))
             updateImage()
         } catch PairingError.staleTransfer { /* Ignore obsolete artwork. */ }
-        catch { message = "No se pudo sincronizar tu Dot. Vuelve a intentarlo." }
+        catch { message = "未能同步 Dot，请重试。" }
     }
 
     private func updateImage() {
@@ -97,7 +97,7 @@ import DotCompanion
         #else
         let credentialsStored = false, voiceAvailable = false
         #endif
-        message = character == nil ? "Abre Dot en el iPhone para sincronizar tu Dot." : "Tu Dot está guardado en el reloj"
+        message = character == nil ? "在 iPhone 上打开 Dot 以同步。" : "Dot 已保存到手表"
         let report: [String: Any] = ["schema": 2, "authentic_character_loaded": character != nil,
                                     "voice_available": voiceAvailable, "credentials_stored": credentialsStored,
                                     "build": Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"]
@@ -109,7 +109,7 @@ import DotCompanion
     #if PERSONAL_DIAGNOSTICS
     func syncSignIn() async {
         guard !syncingSignIn, voice.canSyncSignIn else { return }
-        syncingSignIn = true; signInMessage = "Vinculando el reloj…"
+        syncingSignIn = true; signInMessage = "正在连接手表…"
         defer { syncingSignIn = false }
         do {
             let key = try PrivateWatchKeychain.key()
@@ -122,9 +122,9 @@ import DotCompanion
             guard store?.context == grant.pairing else { throw PrivateWatchError.stale }
             try PrivateWatchKeychain.save(PrivateWatchRecord(grant: grant, credential: value))
             updateImage()
-            signInMessage = "Reloj vinculado. Ya puedes bloquear el iPhone."
+            signInMessage = "手表已连接，可以锁定 iPhone。"
         } catch {
-            signInMessage = "Abre Dot en el iPhone y vuelve a tocar Vincular reloj."
+            signInMessage = "请在 iPhone 上打开 Dot，再轻点「连接手表」。"
         }
     }
 
@@ -139,7 +139,7 @@ import DotCompanion
             try await voice.releaseForHandover()
             try PrivateWatchKeychain.save(PrivateWatchRecord(grant: grant, credential: nil))
             updateImage()
-            signInMessage = "La voz está en el iPhone. Vuelve a vincular para llamar desde el reloj."
+            signInMessage = "语音已转到 iPhone。请重新连接手表后再拨打。"
             reply.send(PrivateWatchMessage(.ack, requestID: message.requestID, grant: grant))
         } catch {
             reply.send(PrivateWatchMessage(.failed, requestID: message.requestID, error: .release))

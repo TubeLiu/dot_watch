@@ -47,10 +47,10 @@ import DotCompanion
 
     private func flush() {
         guard session.activationState == .activated else { return }
-        guard session.isPaired else { onStatus?("Pair your Apple Watch to sync Dot."); return }
-        guard session.isWatchAppInstalled else { onStatus?("Install Dot on your Apple Watch."); return }
+        guard session.isPaired else { onStatus?("请先将 Apple Watch 与 iPhone 配对，再同步 Dot。"); return }
+        guard session.isWatchAppInstalled else { onStatus?("请在 Apple Watch 上安装 Dot。"); return }
         guard let store, let state = store.current else {
-            onStatus?("Open Dot on your iPhone to finish Watch setup."); return
+            onStatus?("请在 iPhone 上打开 Dot，完成手表设置。"); return
         }
         do {
             let encoded = try state.encoded()
@@ -60,10 +60,10 @@ import DotCompanion
             try session.updateApplicationContext(["dot-character-state": encoded])
             if session.isReachable { session.sendMessageData(encoded, replyHandler: nil, errorHandler: nil) }
             guard let appearance = state.appearance else {
-                onStatus?("Watch sign-out queued."); return
+                onStatus?("手表将在下次连接时退出登录。"); return
             }
             if session.outstandingFileTransfers.contains(where: { $0.file.metadata?["dot-character-state"] as? Data == encoded }) {
-                onStatus?("Sending Dot to your Watch…"); return
+                onStatus?("正在把 Dot 同步到手表…"); return
             }
             let image = try Data(contentsOf: store.imageURL)
             try CompanionStorage.validateImage(image, appearance: appearance)
@@ -74,8 +74,8 @@ import DotCompanion
                 try CompanionStorage.write(image, to: file)
             }
             session.transferFile(file, metadata: ["dot-character": 1, "dot-character-state": encoded])
-            onStatus?("Sending Dot to your Watch…")
-        } catch { onStatus?("Open Dot on both devices to retry character sync.") }
+            onStatus?("正在把 Dot 同步到手表…")
+        } catch { onStatus?("请在两台设备上打开 Dot，重新同步头像。") }
     }
 
     nonisolated func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
@@ -123,7 +123,7 @@ import DotCompanion
                !self.session.outstandingFileTransfers.contains(where: { $0.file.fileURL == url }) {
                 try? FileManager.default.removeItem(at: url)
             }
-            onStatus?(succeeded ? "Dot character sent to your Watch." : "Open Dot on both devices to retry character sync.")
+            onStatus?(succeeded ? "Dot 头像已发送到手表。" : "请在两台设备上打开 Dot，重新同步头像。")
         }
     }
 }

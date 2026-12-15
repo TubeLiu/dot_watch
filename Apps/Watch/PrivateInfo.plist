@@ -36,7 +36,7 @@
 	<key>DotWatchAudioProbe</key>
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Usa el micrófono para hablar con tu Dot de ChatGPT o probar el audio del reloj.</string>
+	<string>使用麦克风与 Dot 通话，或在手表上测试录音。</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>

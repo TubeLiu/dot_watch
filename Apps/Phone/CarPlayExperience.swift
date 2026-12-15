@@ -56,19 +56,19 @@ import DotCore
 
     func template() -> CPVoiceControlTemplate {
         let ready = owner.configured && owner.microphoneGranted
-        let title = ready ? owner.status : "Finish setup in Dot on iPhone"
+        let title = ready ? owner.status : "请在 iPhone 上的 Dot 中完成设置"
         let state = CPVoiceControlState(identifier: "dot", titleVariants: [title], image: artwork(), repeats: false)
         if ready {
             if owner.state == .idle || owner.state.surface != .carPlay {
-                let talk = button(.talk, title: owner.state == .idle ? "Talk" : "Talk here", symbol: "waveform")
+                let talk = button(.talk, title: owner.state == .idle ? "呼叫 Dot" : "在此通话", symbol: "waveform")
                 if case .blocked = owner.state { talk.isEnabled = false }
                 state.actionButtons = [talk]
             } else {
                 let muted: Bool
                 if case .active(.carPlay, let value) = owner.state { muted = value } else { muted = false }
-                let mute = button(.mute, title: muted ? "Unmute" : "Mute", symbol: muted ? "mic" : "mic.slash")
+                let mute = button(.mute, title: muted ? "取消静音" : "静音", symbol: muted ? "mic" : "mic.slash")
                 if case .active(.carPlay, _) = owner.state {} else { mute.isEnabled = false }
-                state.actionButtons = [mute, button(.end, title: "End", symbol: "stop.fill")]
+                state.actionButtons = [mute, button(.end, title: "挂断", symbol: "stop.fill")]
             }
         }
         return CPVoiceControlTemplate(voiceControlStates: [state])

@@ -37,27 +37,27 @@ struct WatchView: View {
                 }
                 #if PERSONAL_DIAGNOSTICS
                 if llamadaPedida != nil && !voice.busy {
-                    Text("Llamando a Dot…").font(.caption)
+                    Text("正在呼叫 Dot…").font(.caption)
                 } else if voice.busy {
                     Text(voice.message).font(.caption)
                     if voice.active {
-                        Button(voice.muted ? "Activar micrófono" : "Silenciar", systemImage: voice.muted ? "mic.slash" : "mic") { voice.toggleMute() }
+                        Button(voice.muted ? "取消静音" : "静音", systemImage: voice.muted ? "mic.slash" : "mic") { voice.toggleMute() }
                     }
-                    Button("Colgar", systemImage: "phone.down.fill", role: .destructive) { voice.end() }
+                    Button("挂断", systemImage: "phone.down.fill", role: .destructive) { voice.end() }
                 } else if ReadmeDemo.enabled || (model.watchSignInReady && model.character != nil) {
-                    Button("Llamar a Dot", systemImage: "phone.fill") {
+                    Button("呼叫 Dot", systemImage: "phone.fill") {
                         if !ReadmeDemo.enabled { voice.start(pairing: model.voicePairing) }
                     }
                         .buttonStyle(.borderedProminent)
                         .disabled(audioTest.busy || model.syncingSignIn || dimmed || scenePhase != .active)
-                    Text(ReadmeDemo.enabled ? "Demostración sin cuenta" : voice.message)
+                    Text(ReadmeDemo.enabled ? "演示模式 · 未登录" : voice.message)
                         .font(.caption).foregroundStyle(.secondary)
                 } else if model.watchSignInReady {
-                    Button("Actualizar Dot", systemImage: "arrow.clockwise") { model.refresh() }
+                    Button("刷新 Dot", systemImage: "arrow.clockwise") { model.refresh() }
                         .buttonStyle(.borderedProminent)
                     Text(model.message).font(.caption).foregroundStyle(.secondary)
                 } else {
-                    botonVincular("Vincular reloj").buttonStyle(.borderedProminent)
+                    botonVincular("连接手表").buttonStyle(.borderedProminent)
                     Text(model.signInMessage).font(.caption).foregroundStyle(.secondary)
                 }
                 if !ReadmeDemo.enabled {
@@ -65,8 +65,8 @@ struct WatchView: View {
                 }
                 #else
                 Text(model.message).font(.caption2).foregroundStyle(.secondary)
-                Button("Actualizar Dot", systemImage: "arrow.clockwise") { model.refresh() }
-                Text("Abre Dot en el iPhone para llamar.")
+                Button("刷新 Dot", systemImage: "arrow.clockwise") { model.refresh() }
+                Text("请在 iPhone 上打开 Dot 来通话。")
                     .font(.caption2).foregroundStyle(.secondary)
                 #endif
             }
@@ -149,26 +149,26 @@ struct WatchView: View {
         VStack(spacing: 8) {
             if !voice.busy {
                 NavigationLink { ConversacionesView() } label: {
-                    Label("Conversaciones", systemImage: "text.bubble")
+                    Label("通话记录", systemImage: "text.bubble")
                 }
             }
             if voice.busy && voice.canSyncSignIn {
-                botonVincular("Vincular reloj")
+                botonVincular("连接手表")
                 Text(model.signInMessage).font(.caption2).foregroundStyle(.secondary)
             } else if !voice.busy && model.watchSignInReady && model.character != nil {
-                Button("Actualizar Dot", systemImage: "arrow.clockwise") { model.refresh() }
+                Button("刷新 Dot", systemImage: "arrow.clockwise") { model.refresh() }
                 Text(model.message).font(.caption2).foregroundStyle(.secondary)
             }
             if !voice.busy && model.watchSignInReady && voice.canSyncSignIn {
-                botonVincular("Volver a vincular")
+                botonVincular("重新连接手表")
                 Text(model.signInMessage).font(.caption2).foregroundStyle(.secondary)
             }
             if audioTest.busy {
                 Text(audioTest.message).font(.caption2)
-                Button("Parar prueba", systemImage: "stop.fill", role: .destructive) { audioTest.stop() }
+                Button("停止测试", systemImage: "stop.fill", role: .destructive) { audioTest.stop() }
             } else if !voice.busy {
                 Text(audioTest.message).font(.caption2).foregroundStyle(.secondary)
-                Button("Probar micrófono", systemImage: "mic") { audioTest.start() }
+                Button("测试麦克风", systemImage: "mic") { audioTest.start() }
             }
         }
     }
@@ -191,7 +191,7 @@ struct ConversacionesView: View {
     var body: some View {
         List {
             if history.conversations.isEmpty {
-                Text("Aún no hay conversaciones. Aquí aparecerán las llamadas que hagas a Dot desde el reloj.")
+                Text("暂无通话记录。在手表上与 Dot 的通话会显示在这里。")
                     .font(.caption2).foregroundStyle(.secondary)
             }
             ForEach(history.conversations) { conversation in
@@ -207,7 +207,7 @@ struct ConversacionesView: View {
             }
             .onDelete { offsets in history.delete(offsets.map { history.conversations[$0].id }) }
         }
-        .navigationTitle("Conversaciones")
+        .navigationTitle("通话记录")
         .onAppear { history.load() }
     }
 }
@@ -222,7 +222,7 @@ struct ConversacionView: View {
                 ForEach(Array(conversation.lines.enumerated()), id: \.offset) { _, line in
                     let mine = line.speaker == .me
                     VStack(alignment: mine ? .trailing : .leading, spacing: 1) {
-                        Text(mine ? "Tú" : "Dot").font(.caption2).foregroundStyle(.secondary)
+                        Text(mine ? "我" : "Dot").font(.caption2).foregroundStyle(.secondary)
                         Text(line.text)
                             .font(.footnote)
                             .padding(.horizontal, 7).padding(.vertical, 5)
@@ -232,7 +232,7 @@ struct ConversacionView: View {
                     .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
                 }
                 if let end = conversation.endedAt {
-                    Text("Duración: \(Self.duration(end.timeIntervalSince(conversation.startedAt)))")
+                    Text("通话时长 \(Self.duration(end.timeIntervalSince(conversation.startedAt)))")
                         .font(.caption2).foregroundStyle(.secondary).padding(.top, 4)
                 }
             }
@@ -242,7 +242,7 @@ struct ConversacionView: View {
 
     private static func duration(_ seconds: TimeInterval) -> String {
         let total = max(0, Int(seconds.rounded()))
-        return total < 60 ? "\(total) s" : "\(total / 60) min \(total % 60) s"
+        return total < 60 ? "\(total) 秒" : "\(total / 60) 分 \(total % 60) 秒"
     }
 }
 #endif

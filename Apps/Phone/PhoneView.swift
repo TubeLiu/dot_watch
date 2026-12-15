@@ -9,15 +9,15 @@ struct PhoneView: View {
 
     var body: some View {
         VStack(spacing: 24) {
-            Text("Dot on iPhone").font(.largeTitle.bold())
+            Text("iPhone 上的 Dot").font(.largeTitle.bold())
             Spacer(minLength: 0)
             Group {
                 if let image = model.character {
                     Image(uiImage: image).resizable().scaledToFit()
                         .scaleEffect(reduceMotion || scenePhase != .active ? 1 : 1 + min(0.035, model.level * 0.15))
-                        .accessibilityLabel("Your ChatGPT Dot")
+                        .accessibilityLabel("你的 ChatGPT 智能伙伴 Dot")
                 } else {
-                    Text("Your Dot will appear here after setup.")
+                    Text("设置完成后，这里会显示你的 Dot。")
                         .foregroundStyle(.secondary).multilineTextAlignment(.center)
                 }
             }
@@ -28,45 +28,45 @@ struct PhoneView: View {
             }
             Spacer(minLength: 0)
             if model.state == .idle {
-                Button("Talk to Dot", systemImage: "waveform") { Task { await model.start(.phone) } }
+                Button("呼叫 Dot", systemImage: "waveform") { Task { await model.start(.phone) } }
                     .buttonStyle(.borderedProminent).controlSize(.large)
                     .disabled(!model.configured || model.busy)
                 if model.personalBuild {
                     if model.browserSetupAvailable {
-                        Button("Sign in using Safari") { browserSetupPresented = true }
+                        Button("使用 Safari 登录") { browserSetupPresented = true }
                     }
-                    Button(model.busy ? "Connecting…" : "Refresh connection and appearance") { Task { await model.load() } }
+                    Button(model.busy ? "正在连接…" : "刷新连接和头像") { Task { await model.load() } }
                         .disabled(model.busy)
                 } else if model.identity == nil {
-                    Button("Continue with ChatGPT") { Task { await model.signIn() } }
+                    Button("使用 ChatGPT 继续") { Task { await model.signIn() } }
                         .buttonStyle(.bordered).disabled(model.busy || !model.signInAvailable)
                     if !model.signInAvailable {
-                        Text("OpenAI sign-in will be available when registration is complete.")
+                        Text("注册完成后即可使用 OpenAI 登录。")
                             .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     }
                 }
                 if model.personalBuild || model.configured || model.identity != nil {
-                    Button("Sign out", role: .destructive) { model.signOut() }.disabled(model.busy)
+                    Button("退出登录", role: .destructive) { model.signOut() }.disabled(model.busy)
                 }
             } else {
                 if model.state.surface == .carPlay {
-                    Button("Talk on iPhone") { Task { await model.start(.phone) } }
+                    Button("在 iPhone 上通话") { Task { await model.start(.phone) } }
                 }
                 HStack(spacing: 28) {
                     if case .active(_, let muted) = model.state {
-                        Button(muted ? "Unmute" : "Mute", systemImage: muted ? "mic.slash" : "mic") { model.toggleMute() }
+                        Button(muted ? "取消静音" : "静音", systemImage: muted ? "mic.slash" : "mic") { model.toggleMute() }
                             .buttonStyle(.bordered)
                     }
-                    Button("End", systemImage: "stop.fill", role: .destructive) { model.end() }
+                    Button("挂断", systemImage: "stop.fill", role: .destructive) { model.end() }
                         .buttonStyle(.borderedProminent)
                 }.controlSize(.large)
             }
             if model.personalBuild {
-                ShareLink(item: model.diagnosticsURL) { Label("Share diagnostics", systemImage: "square.and.arrow.up") }
+                ShareLink(item: model.diagnosticsURL) { Label("分享诊断信息", systemImage: "square.and.arrow.up") }
                     .font(.footnote)
                 Text(model.watchStatus).font(.footnote).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
-                Text("Personal diagnostic · \(model.buildLabel)").font(.caption2).foregroundStyle(.tertiary)
+                Text("个人诊断版 · \(model.buildLabel)").font(.caption2).foregroundStyle(.tertiary)
             }
         }
         .padding(28)

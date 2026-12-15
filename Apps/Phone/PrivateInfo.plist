@@ -46,7 +46,7 @@
 	<key>DotPrivateBrowserSetup</key>
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Speak with your existing ChatGPT Dot.</string>
+	<string>使用麦克风与你的 ChatGPT 智能伙伴 Dot 通话。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
