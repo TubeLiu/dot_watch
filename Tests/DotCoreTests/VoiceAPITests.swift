@@ -6,15 +6,25 @@ final class MockProtocol: URLProtocol, @unchecked Sendable {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var responses: [(Int, [String: String], Data)] = []
     nonisolated(unsafe) private static var requests: [URLRequest] = []
-    static func prepare(_ values: [(Int, [String: String], Data)]) { lock.withLock { responses = values; requests = [] } }
+    nonisolated(unsafe) private static var stallStop = false
+    static func prepare(_ values: [(Int, [String: String], Data)], stallNextStop: Bool = false) {
+        lock.withLock { responses = values; requests = []; stallStop = stallNextStop }
+    }
     static var recorded: [URLRequest] { lock.withLock { requests } }
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
-        let response = Self.lock.withLock { () -> (Int, [String: String], Data) in
+        let response = Self.lock.withLock { () -> (Int, [String: String], Data)? in
             Self.requests.append(request)
+            if Self.stallStop, request.url?.path.hasSuffix("/stop") == true {
+                Self.stallStop = false
+                // No completion: exercise URLSession cancellation at the stop
+                // deadline, rather than a synthetic server response.
+                return nil
+            }
             return Self.responses.isEmpty ? (599, [:], Data()) : Self.responses.removeFirst()
         }
+        guard let response else { return }
         client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: response.0, httpVersion: nil, headerFields: response.1)!, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: response.2)
         client?.urlProtocolDidFinishLoading(self)
@@ -24,10 +34,10 @@ final class MockProtocol: URLProtocol, @unchecked Sendable {
 
 @Suite(.serialized)
 struct VoiceAPITests {
-    func client() throws -> DotVoiceAPI {
+    func client(stopDeadline: Duration? = nil) throws -> DotVoiceAPI {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [MockProtocol.self]
-        return DotVoiceAPI(http: DotHTTPClient(credentials: try ChatGPTCredentials(accessToken: "fixture-token", accountID: "fixture-account"), session: URLSession(configuration: config)))
+        return DotVoiceAPI(http: DotHTTPClient(credentials: try ChatGPTCredentials(accessToken: "fixture-token", accountID: "fixture-account"), session: URLSession(configuration: config)), stopDeadline: stopDeadline)
     }
     func dot() throws -> DotIdentity { try DotIdentity(primary: IdentityTests().fixture()) }
     var created: (Int, [String: String], Data) { (201, ["Location": "https://untrusted.test/rtc_fixture"], Data("v=0\r\n".utf8)) }
@@ -54,6 +64,40 @@ struct VoiceAPITests {
         await #expect(throws: DotError.callAlreadyActive) { try await api.create(dot: dot(), offerSDP: "v=0\r\n") }
         try await api.stop(call)
         #expect(await api.ownedConnection == nil)
+    }
+
+    @Test func timedOutWatchStopRetainsCallAndAllowsExplicitRetry() async throws {
+        MockProtocol.prepare([created, (204, [:], Data())], stallNextStop: true)
+        let api = try client(stopDeadline: .milliseconds(150))
+        let call = try await api.create(dot: dot(), offerSDP: "v=0\r\n")
+        do {
+            try await api.stop(call)
+            Issue.record("A stalled stop must not be treated as success")
+        } catch {
+            #expect((error as? URLError)?.code == .timedOut)
+        }
+        #expect(await api.ownedConnection == call)
+        await #expect(throws: DotError.callAlreadyActive) {
+            try await api.create(dot: dot(), offerSDP: "v=0\r\n")
+        }
+        #expect(MockProtocol.recorded.count == 2)
+        try await api.stop(call)
+        #expect(await api.ownedConnection == nil)
+        #expect(MockProtocol.recorded.count == 3)
+    }
+
+    @Test func timedOutRecoveredWatchStopCanRetrySameCallWithoutAllocation() async throws {
+        MockProtocol.prepare([(204, [:], Data())], stallNextStop: true)
+        let api = try client(stopDeadline: .milliseconds(150))
+        do {
+            try await api.stopRecovered(dotID: "fixture-dot", callID: "rtc_fixture")
+            Issue.record("A stalled recovered stop must not be treated as success")
+        } catch {
+            #expect((error as? URLError)?.code == .timedOut)
+        }
+        try await api.stopRecovered(dotID: "fixture-dot", callID: "rtc_fixture")
+        #expect(MockProtocol.recorded.count == 2)
+        #expect(MockProtocol.recorded.allSatisfy { $0.url?.path.hasSuffix("/rtc_fixture/stop") == true })
     }
 
     @Test func callAlreadyGoneOnServerCountsAsStopped() async throws {

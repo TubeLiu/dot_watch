@@ -43,7 +43,8 @@ struct WatchView: View {
                     if voice.active {
                         Button(voice.muted ? "取消静音" : "静音", systemImage: voice.muted ? "mic.slash" : "mic") { voice.toggleMute() }
                     }
-                    Button("挂断", systemImage: "phone.down.fill", role: .destructive) { voice.end() }
+                    Button(voice.cleaningUp ? "正在挂断…" : "挂断", systemImage: "phone.down.fill", role: .destructive) { voice.end() }
+                        .disabled(voice.cleaningUp)
                 } else if ReadmeDemo.enabled || (model.watchSignInReady && model.character != nil) {
                     Button("呼叫 Dot", systemImage: "phone.fill") {
                         if !ReadmeDemo.enabled { voice.start(pairing: model.voicePairing) }
@@ -147,6 +148,9 @@ struct WatchView: View {
 
     private var detalles: some View {
         VStack(spacing: 8) {
+            if let summary = voice.timingSummary, !voice.active, !voice.cleaningUp {
+                Text(summary).font(.caption2).foregroundStyle(.secondary)
+            }
             if !voice.busy {
                 NavigationLink { ConversacionesView() } label: {
                     Label("通话记录", systemImage: "text.bubble")

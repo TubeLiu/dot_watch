@@ -48,6 +48,8 @@ private final class WatchVoiceInbox: Sendable {
     @Published private(set) var message = "可以呼叫了"
     @Published private(set) var busy = false
     @Published private(set) var active = false
+    @Published private(set) var cleaningUp = false
+    @Published private(set) var timingSummary: String? = nil
     @Published private(set) var muted = false
     @Published private(set) var level = 0.0
     private var sessionID: UUID?
@@ -56,7 +58,14 @@ private final class WatchVoiceInbox: Sendable {
     private var operation: Task<Void, Never>?
     private var cleanup: Task<Void, Never>?
     private var stream: Task<Void, Never>?
+    private var transportTask: Task<Void, Error>?
     private var api: DotVoiceAPI?
+    private var apiCredentialHash: String?
+    // Do not cancel an allocation while its call ID is still unknown.
+    private var allocating = false
+    private var latencyStart = ContinuousClock.now
+    private var latency: [String: Int] = [:]
+    private static let stopDeadline: Duration = .seconds(5)
     private var audio = WatchVoiceAudio()
     private let callKit = WatchCallKit()
     private var link: DirectWatchLink?
@@ -91,7 +100,7 @@ private final class WatchVoiceInbox: Sendable {
     private var inboxDrops = 0
     private var lateAudioTicks = 0
     private var observers: [NSObjectProtocol] = []
-    var canSyncSignIn: Bool { !active && (!busy || (stopped && operation == nil && cleanup == nil && audio.fullyClosed)) }
+    var canSyncSignIn: Bool { !active && (!busy || (stopped && operation == nil && cleanup == nil && audio.fullyClosed && callKit.released)) }
 
     func updateCredentialPresence(_ stored: Bool) { credentialsStored = stored }
 
@@ -114,6 +123,7 @@ private final class WatchVoiceInbox: Sendable {
 
     func start(pairing: CharacterPairing?) {
         guard !busy else { return }
+        let tappedAt = ContinuousClock.now
         guard let pairing, pairing.appearance != nil else { message = "请在 iPhone 上刷新 Dot。"; return }
         let credentials: ChatGPTCredentials
         let pendingRelease: Bool
@@ -128,62 +138,88 @@ private final class WatchVoiceInbox: Sendable {
         let id = UUID()
         sessionID = id; self.pairing = pairing
         busy = true; active = false; muted = false; stopped = false; connected = false
-        failure = nil; releaseAttempts = []; receivedPackets = 0; sentPackets = 0; eventCount = 0; inputEvents = 0; outputEvents = 0
+        failure = nil; stoppedAt = "idle"; releaseAttempts = []
+        latencyStart = tappedAt; latency = ["tap_call": 0]; timingSummary = nil; mark("credentials_ready")
+        receivedPackets = 0; sentPackets = 0; eventCount = 0; inputEvents = 0; outputEvents = 0
         transportDiagnostics = [:]
         transcript = DotTranscriptCollector(); conversationID = UUID(); conversationStart = Date()
         transcriptDirty = false; transcriptSavedAt = .distantPast; eventTypes = [:]
         DotHTTPDiagnostics.shared.reset()
         jitterLostPackets = 0; jitterLatePackets = 0; jitterDuplicatePackets = 0; jitterOverflowDrops = 0; inboxDrops = 0; lateAudioTicks = 0
         audio = WatchVoiceAudio()
-        audio.onStartupStep = { [weak self] in self?.save() }
+        // Keep per-step timings in memory; writing a JSON file on every
+        // engine startup step serializes disk IO with audio initialization.
+        audio.onStartupStep = { [weak self] in
+            guard let self, let step = self.audio.startupSteps.last else { return }
+            self.mark("audio_" + step)
+        }
         let inbox = WatchVoiceInbox()
         self.inbox = inbox
         checkpoint("preparing", message: "正在呼叫 Dot…")
         operation = Task { [weak self] in
             guard let self else { return }
             defer { self.operation = nil }
-            // El certificado DTLS usa criptografía en Swift puro: se genera fuera
-            // del hilo principal y a la vez que el audio, para que watchOS no
-            // cierre la app por bloquear la pantalla más de 10 segundos.
-            let linkTask = Task.detached(priority: .userInitiated) { try DirectWatchLink() }
-            do {
-                if pendingRelease {
-                    // Una llamada anterior quedó abierta en el servidor: se cierra antes y,
-                    // si no se puede, se olvida para que el reloj nunca quede bloqueado.
-                    self.checkpoint("previous_release", message: "正在结束上次通话…")
-                    do { try await self.releaseServer(); self.releaseAttempts.append("previous:ok") }
-                    catch {
-                        self.releaseAttempts.append("previous:" + Self.failureCode(error))
-                        try? PrivateWatchKeychain.saveJournal(nil); self.api = nil
-                    }
-                    try self.checkRunning(id)
-                    self.checkpoint("preparing", message: "正在呼叫 Dot…")
+            // Recover a persisted, known call before allocating another one.
+            // Never discard the journal merely to make the next call look fast.
+            if pendingRelease {
+                self.checkpoint("previous_release", message: "正在结束上次通话…")
+                do { try await self.releaseServer(); self.releaseAttempts.append("previous:ok") }
+                catch {
+                    self.releaseAttempts.append("previous:" + Self.failureCode(error))
+                    self.failure = Self.failureCode(error)
+                    self.stopped = true
+                    self.phase = "release_pending"
+                    self.message = self.releaseMessage()
+                    self.save()
+                    return
                 }
-                // watchOS solo deja usar UDP durante una llamada CallKit (Apple TN3135).
-                try await self.callKit.start()
+            }
+            do {
                 try self.checkRunning(id)
+                self.checkpoint("preparing", message: "正在呼叫 Dot…")
+                let http = DotHTTPClient(credentials: credentials)
+                // Read-only discovery and thread verification can run alongside
+                // the system call, muted audio setup and CPU-only certificate.
+                // UDP and server allocation still wait for verified identity
+                // and a successful CallKit/audio setup.
+                async let verifiedDot = Self.verifyDot(http: http, credentials: credentials,
+                                                     pairing: pairing)
+                let linkTask = Task.detached(priority: .userInitiated) { try DirectWatchLink() }
+                defer { linkTask.cancel() }
+
+                self.mark("callkit_start")
+                try await self.callKit.start()
+                self.mark("callkit_ready")
+                try self.checkRunning(id)
+                self.checkpoint("audio_preparing", message: "正在准备音频…")
                 try await self.audio.prepare(systemSession: true)
                 try self.checkRunning(id)
                 try self.audio.startMuted()
+                self.mark("audio_ready_muted")
                 self.checkpoint("certificate", message: "正在建立安全连接…")
                 let link = try await linkTask.value
+                self.mark("certificate_ready")
                 try self.checkRunning(id)
                 self.link = link
                 link.setHandlers(audio: { @Sendable packet in inbox.audio(packet) },
                                  event: { @Sendable data in inbox.event(data) })
                 self.checkpoint("signaling", message: "正在连接 Dot…")
-                let http = DotHTTPClient(credentials: credentials)
-                let dot = try await http.discover()
+                let dot = try await verifiedDot
+                self.mark("identity_verified")
                 try self.checkRunning(id)
-                guard pairing.appearance?.accountHash == PairedAppearance.hash(Data(credentials.accountID.utf8)),
-                      pairing.appearance?.dotHash == PairedAppearance.hash(Data(dot.dotID.utf8)) else { throw DotError.identityMismatch }
-                try await http.verifyThread(dot)
-                try self.checkRunning(id)
-                let api = DotVoiceAPI(http: http); self.api = api
+                let api = DotVoiceAPI(http: http, stopDeadline: Self.stopDeadline)
+                self.api = api
+                self.apiCredentialHash = DotHTTPClient.sha256(Data(credentials.accessToken.utf8))
                 try PrivateWatchKeychain.saveJournal(WatchCallJournal(dotID: dot.dotID, callID: nil))
                 let call: DotVoiceConnection
-                do { call = try await api.create(dot: dot, offerSDP: link.offer) }
-                catch {
+                self.allocating = true
+                self.mark("allocate_start")
+                do {
+                    call = try await api.create(dot: dot, offerSDP: link.offer)
+                    self.allocating = false
+                    self.mark("allocate_done")
+                } catch {
+                    self.allocating = false
                     if !(await api.allocationNeedsReconciliation) { try PrivateWatchKeychain.saveJournal(nil) }
                     throw error
                 }
@@ -195,14 +231,21 @@ private final class WatchVoiceInbox: Sendable {
                 // reloj hasta recibir sus comprobaciones ICE, y «attach» la espera.
                 self.checkpoint("transport", message: "正在连接音频…")
                 let transport = Task.detached(priority: .userInitiated) { try await link.connect() }
-                do { try await api.attach(call) } catch { transport.cancel(); throw error }
+                self.transportTask = transport
+                defer { transport.cancel(); self.transportTask = nil }
+                self.mark("attach_start")
+                try await api.attach(call)
+                self.mark("attach_done")
                 try self.checkRunning(id)
                 try await transport.value
+                self.mark("transport_ready")
                 try self.checkRunning(id)
                 self.connected = true
                 try self.audio.enable(muted: false)
                 self.active = true
                 self.callKit.connected()
+                self.mark("voice_ready")
+                self.publishTimingSummary()
                 self.checkpoint("active", message: "正在听")
                 self.startStreaming(id)
             } catch {
@@ -213,6 +256,21 @@ private final class WatchVoiceInbox: Sendable {
                 }
             }
         }
+    }
+
+    private nonisolated static func verifyDot(http: DotHTTPClient, credentials: ChatGPTCredentials,
+                                             pairing: CharacterPairing) async throws -> DotIdentity {
+        guard pairing.appearance?.accountHash == PairedAppearance.hash(Data(credentials.accountID.utf8)) else {
+            throw DotError.identityMismatch
+        }
+        let dot = try await http.discover()
+        try Task.checkCancellation()
+        guard pairing.appearance?.dotHash == PairedAppearance.hash(Data(dot.dotID.utf8)) else {
+            throw DotError.identityMismatch
+        }
+        try await http.verifyThread(dot)
+        try Task.checkCancellation()
+        return dot
     }
 
     func verifyPairing(_ current: CharacterPairing?) {
@@ -239,47 +297,99 @@ private final class WatchVoiceInbox: Sendable {
     }
 
     func end(reason: String = "user", preserveMessage: Bool = false) {
-        guard let id = sessionID else { return }
+        guard let id = sessionID, cleanup == nil else { return }
+        // Keep retry timing separate from the previous release attempt.
+        for key in ["end_confirmed", "system_end_confirmed", "server_stop_confirmed", "local_audio_closed"] { latency.removeValue(forKey: key) }
+        mark("tap_end")
+        if !preserveMessage { message = "正在关闭本地音频…" }
+        // Cancel read-only work, attach and transport waits; never cancel the
+        // allocation request before its call ID has been safely journaled.
+        callKit.cancelStart()
+        if !allocating { operation?.cancel() }
         stopLocal(reason: reason)
-        if !preserveMessage { message = "正在挂断…" }
-        guard cleanup == nil else { return }
+        if !preserveMessage && audio.fullyClosed { message = "本地音频已关闭，正在挂断…" }
+        cleaningUp = true
         cleanup = Task { [weak self] in
             guard let self else { return }
-            defer { self.cleanup = nil }
-            await self.operation?.value
-            guard self.audio.close() else { self.message = "请再次轻点「挂断」以关闭音频。"; self.save(); return }
-            await self.callKit.finish()
-            // Avisar al servidor de que se cuelga. Si la red falla un momento (por ejemplo,
-            // porque una llamada del iPhone acaba de quitarle el audio al reloj), se reintenta
-            // una vez; si aun así no se puede, el reloj queda libre y la próxima llamada
-            // cierra primero la anterior (start → pendingRelease).
-            for attempt in 0..<2 {
-                if attempt > 0 { try? await Task.sleep(for: .seconds(3)) }
-                do { try await self.releaseServer(); self.releaseAttempts.append("ok"); break }
-                catch { self.releaseAttempts.append(Self.failureCode(error)) }
+            defer { self.cleanup = nil; self.cleaningUp = false }
+            // CallKit termination no longer waits for signaling/creation to
+            // finish. Its own pending start transaction is coordinated inside
+            // WatchCallKit. The server stop follows the allocation response if
+            // one is in flight and runs concurrently with system termination.
+            let systemEnd = Task { @MainActor in
+                self.mark("system_end_start")
+                let released = await self.callKit.finish()
+                self.mark("system_end_done")
+                if released { self.mark("system_end_confirmed") }
+                if released && !preserveMessage && self.audio.fullyClosed {
+                    self.message = "本机通话已结束，正在确认服务端释放…"
+                }
+                return released
             }
-            if self.sessionID == id {
+            await self.operation?.value
+            let localAudioReleased = self.audio.close()
+            if localAudioReleased, self.latency["local_audio_closed"] == nil { self.mark("local_audio_closed") }
+            self.mark("server_stop_start")
+            var serverReleased = false
+            do {
+                try await self.releaseServer()
+                self.releaseAttempts.append("ok")
+                serverReleased = true
+                self.mark("server_stop_confirmed")
+            } catch {
+                self.failure = Self.failureCode(error)
+                self.releaseAttempts.append(Self.failureCode(error))
+            }
+            self.mark("server_stop_done")
+            let systemReleased = await systemEnd.value
+            self.storeConversation(final: true)
+            guard self.sessionID == id else { return }
+            if localAudioReleased && systemReleased && serverReleased {
                 self.lastClosedID = id; self.sessionID = nil; self.pairing = nil; self.busy = false
                 self.phase = "idle"
+                self.mark("end_confirmed")
                 if !preserveMessage { self.message = "通话已结束" }
-                self.save()
+            } else {
+                // Keep the known call ID / uncertain-allocation journal, and make
+                // the distinction between local hangup and acknowledged release.
+                self.phase = "release_pending"
+                if !localAudioReleased || !systemReleased {
+                    self.message = "系统音频释放未确认，请再次轻点「挂断」。"
+                } else {
+                    self.message = self.releaseMessage()
+                }
             }
+            self.publishTimingSummary()
+            self.save()
         }
+    }
+
+    private func releaseMessage() -> String {
+        if let journal = try? PrivateWatchKeychain.journal(), journal.callID == nil {
+            return "本机通话已结束，但上次分配结果不明。请保留诊断，确认服务端会话后再拨打。"
+        }
+        if failure == "http_401" {
+            return "本机通话已结束。请重新登录并连接手表，再轻点「挂断」。"
+        }
+        return "本机通话已结束，上次会话释放未确认。请轻点「挂断」重试。"
     }
 
     private func stopLocal(reason: String) {
         if !stopped { stoppedAt = phase }
         stopped = true; active = false; level = 0
         mutePending = false
-        // Let a bounded allocation response finish so its call ID can be stopped.
-        // Local audio and transport close immediately; checkRunning prevents activation.
+        // Close the microphone and player first, before transport closure or
+        // transcript IO. No speech can be captured while the server responds.
         stream?.cancel(); stream = nil
-        storeConversation(final: true)
+        let closed = audio.close()
+        mark("local_audio_close_returned")
+        if closed { mark("local_audio_closed") }
+        transportTask?.cancel()
         inboxDrops = inbox?.droppedPackets ?? inboxDrops
         inbox?.close(); inbox = nil
         if let link { transportDiagnostics = link.diagnostics }
         link?.close(); link = nil
-        audio.close(); phase = "stopping"
+        phase = "stopping"
         if reason != "user" && reason != "phone_ended" { failure = reason }
         save()
     }
@@ -336,27 +446,30 @@ private final class WatchVoiceInbox: Sendable {
             do { try await api.stop(call) }
             catch DotError.http(401) {
                 // A renewed token must also be usable to release the old call.
-                guard let credentials = try PrivateWatchKeychain.record()?.credential?.checked() else { throw PrivateWatchError.release }
-                let renewed = DotVoiceAPI(http: DotHTTPClient(credentials: credentials))
+                guard let credentials = try PrivateWatchKeychain.record()?.credential?.checked(),
+                      DotHTTPClient.sha256(Data(credentials.accessToken.utf8)) != apiCredentialHash else {
+                    throw DotError.http(401)
+                }
+                let renewed = DotVoiceAPI(http: DotHTTPClient(credentials: credentials), stopDeadline: Self.stopDeadline)
                 try await renewed.stopRecovered(dotID: call.dotID, callID: call.callID)
                 self.api = nil
             }
         } else if let journal = try PrivateWatchKeychain.journal() {
             guard let callID = journal.callID,
                   let credentials = try PrivateWatchKeychain.record()?.credential?.checked() else { throw PrivateWatchError.release }
-            let recovered = DotVoiceAPI(http: DotHTTPClient(credentials: credentials))
+            let recovered = DotVoiceAPI(http: DotHTTPClient(credentials: credentials), stopDeadline: Self.stopDeadline)
             try await recovered.stopRecovered(dotID: journal.dotID, callID: callID)
         }
         if let api, await api.allocationNeedsReconciliation { throw PrivateWatchError.release }
         try PrivateWatchKeychain.saveJournal(nil)
-        api = nil
+        api = nil; apiCredentialHash = nil
     }
 
     /// Called before granting phone/CarPlay permission or deleting a token.
     func releaseForHandover() async throws {
         if sessionID == nil, try PrivateWatchKeychain.journal() != nil { sessionID = UUID(); busy = true }
         if busy { end(reason: "handover"); await cleanup?.value }
-        guard !busy, audio.fullyClosed, try PrivateWatchKeychain.journal() == nil else { throw PrivateWatchError.release }
+        guard !busy, audio.fullyClosed, callKit.released, try PrivateWatchKeychain.journal() == nil else { throw PrivateWatchError.release }
     }
 
     private func activity(_ data: Data) -> Bool {
@@ -396,9 +509,26 @@ private final class WatchVoiceInbox: Sendable {
         try Task.checkCancellation()
         guard !stopped, sessionID == id else { throw WatchVoiceFailure.stopped }
     }
+    private func mark(_ step: String) {
+        let time = latencyStart.duration(to: .now).components
+        latency[step] = Int(time.seconds * 1_000 + time.attoseconds / 1_000_000_000_000_000)
+    }
+    private func publishTimingSummary() {
+        func elapsed(_ end: String, from start: String) -> String? {
+            guard let finish = latency[end], let begin = latency[start], finish >= begin else { return nil }
+            return String(format: "%.1f 秒", Double(finish - begin) / 1_000)
+        }
+        var values: [String] = []
+        if let value = elapsed("voice_ready", from: "tap_call") { values.append("呼叫 " + value) }
+        if let value = elapsed("local_audio_closed", from: "tap_end") { values.append("本地音频关闭 " + value) }
+        if let value = elapsed("end_confirmed", from: "tap_end") { values.append("挂断确认 " + value) }
+        else if phase == "release_pending" { values.append("释放待确认") }
+        timingSummary = values.isEmpty ? nil : values.joined(separator: " · ")
+    }
+
     private func checkpoint(_ phase: String, message: String) { self.phase = phase; self.message = message; save() }
     private func save() {
-        let report: [String: Any] = ["schema": 4, "audio_startup_steps": audio.startupSteps, "phase": phase, "stopped_at_phase": stoppedAt, "active": active, "muted": muted,
+        let report: [String: Any] = ["schema": 5, "latency_milestones_ms": latency, "audio_startup_steps": audio.startupSteps, "phase": phase, "stopped_at_phase": stoppedAt, "active": active, "muted": muted,
             "build": "\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown") (\(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"))",
             "updated_at": ISO8601DateFormatter().string(from: Date()), "failure": failure as Any? ?? NSNull(),
             "captured_frames": audio.capturedFrames, "scheduled_playback_frames": audio.playedFrames,
@@ -448,10 +578,11 @@ private final class WatchVoiceInbox: Sendable {
     private let controller = CXCallController()
     private var callID: UUID?
     private var ending = false
+    private var startCancelled = false
+    private var startRequestPending = false
     private var generation = 0
     private var audioActive = false
     private var activationWaiter: CheckedContinuation<Void, Error>?
-    private var deactivationWaiter: CheckedContinuation<Void, Never>?
     private var steps: [String] = []
     private var lastError = "none"
     var onSystemEnd: (() -> Void)?
@@ -468,37 +599,56 @@ private final class WatchVoiceInbox: Sendable {
         provider.setDelegate(self, queue: .main)
     }
 
+    var released: Bool { callID == nil && !audioActive && !startRequestPending }
+
     var diagnostics: [String: Any] {
-        ["steps": steps, "error": lastError, "audio_active": audioActive, "call_open": callID != nil]
+        ["steps": steps, "error": lastError, "audio_active": audioActive,
+         "call_open": callID != nil, "start_pending": startRequestPending, "released": released]
     }
 
-    /// Pide al sistema una llamada saliente y espera a que active el audio.
+    /// Request an outgoing system call, then wait for audio activation. A
+    /// user hangup wakes the activation waiter immediately (not after 10 s).
     func start() async throws {
-        steps = []; lastError = "none"; ending = false
+        try Task.checkCancellation()
+        guard released, !ending else { throw WatchVoiceFailure.callkit }
+        steps = []; lastError = "none"; startCancelled = false
         generation += 1
         let current = generation
         steps.append("request_start")
-        // Al abrir la app desde la bola de la esfera, el sistema rechaza la primera
-        // petición con «acción no válida» (código 6): se reintenta hasta 6 veces.
+        // Some watchOS versions transiently reject launch from a complication.
+        // Retain the existing retry window, but never retry after End.
         var attempt = 0
         while true {
+            try Task.checkCancellation()
+            guard generation == current, !ending, !startCancelled else { throw WatchVoiceFailure.stopped }
             let id = UUID()
             callID = id
+            startRequestPending = true
             do {
                 try await request(CXStartCallAction(call: id, handle: CXHandle(type: .generic, value: "Dot")))
+                startRequestPending = false
                 break
             } catch {
-                callID = nil
+                startRequestPending = false
                 let value = error as NSError
+                let timedOut = error as? WatchVoiceFailure == .callkit
+                // A timed-out transaction may still have reached CallKit. Keep
+                // its ID so finish() can report/terminate it; stale start actions
+                // are explicitly rejected by the delegate.
+                if !timedOut { callID = nil }
                 let invalid = value.domain == CXErrorDomainRequestTransaction
                     && value.code == CXErrorCodeRequestTransactionError.Code.invalidAction.rawValue
-                guard invalid, attempt < 6, generation == current, !ending else { lastError = Self.code(error); throw WatchVoiceFailure.callkit }
+                guard invalid, attempt < 6, generation == current, !ending, !startCancelled else {
+                    lastError = timedOut ? "start_transaction_timeout" : Self.code(error)
+                    throw WatchVoiceFailure.callkit
+                }
                 attempt += 1
                 steps.append("retry_invalid_action")
                 try await Task.sleep(for: .milliseconds(500))
-                guard generation == current, !ending else { throw WatchVoiceFailure.stopped }
             }
         }
+        try Task.checkCancellation()
+        guard generation == current, !ending, !startCancelled else { throw WatchVoiceFailure.stopped }
         steps.append("start_accepted")
         if !audioActive {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -512,7 +662,17 @@ private final class WatchVoiceInbox: Sendable {
                 }
             }
         }
+        try Task.checkCancellation()
+        guard generation == current, !ending, !startCancelled else { throw WatchVoiceFailure.stopped }
         steps.append("audio_ready")
+    }
+
+    func cancelStart() {
+        startCancelled = true
+        if let waiter = activationWaiter {
+            activationWaiter = nil
+            waiter.resume(throwing: WatchVoiceFailure.stopped)
+        }
     }
 
     func connected() {
@@ -521,35 +681,58 @@ private final class WatchVoiceInbox: Sendable {
         steps.append("connected")
     }
 
-    /// Termina la llamada del sistema y espera (como mucho 3 s) a que libere el audio.
-    func finish() async {
-        if let waiter = activationWaiter { activationWaiter = nil; waiter.resume(throwing: WatchVoiceFailure.stopped) }
+    /// Close CallKit while server cleanup proceeds. Only wait for a pending
+    /// system start transaction, not the HTTP allocation or transport.
+    func finish() async -> Bool {
+        cancelStart()
+        ending = true
+        defer { ending = false }
+        while startRequestPending {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
         if let id = callID {
-            ending = true
             steps.append("request_end")
             do { try await request(CXEndCallAction(call: id)) }
-            catch { lastError = Self.code(error); provider.reportCall(with: id, endedAt: nil, reason: .failed) }
-            callID = nil; ending = false
-        }
-        guard audioActive, deactivationWaiter == nil else { return }
-        let current = generation
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            deactivationWaiter = continuation
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(3))
-                guard let self, self.generation == current, let waiter = self.deactivationWaiter else { return }
-                self.deactivationWaiter = nil
-                self.steps.append("deactivate_timeout")
-                waiter.resume()
+            catch {
+                lastError = Self.code(error)
+                provider.reportCall(with: id, endedAt: nil, reason: .failed)
+                if !audioActive { callID = nil }
             }
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while !released, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        if !released { steps.append("deactivate_or_end_timeout") }
+        // A timeout is not proof that AVAudioSession has deactivated.
+        return released
+    }
+
+    /// A one-shot continuation gates a transaction callback and its watchdog.
+    /// A late callback is ignored; the end path still uses the original UUID.
+    @MainActor private final class TransactionReply {
+        var waiter: CheckedContinuation<Void, Error>?
+        var timeout: Task<Void, Never>?
+        init(_ waiter: CheckedContinuation<Void, Error>) { self.waiter = waiter }
+        func complete(_ error: Error?) {
+            guard let waiter else { return }
+            self.waiter = nil
+            timeout?.cancel(); timeout = nil
+            if let error { waiter.resume(throwing: error) } else { waiter.resume() }
         }
     }
 
     private func request(_ action: CXAction) async throws {
         let transaction = CXTransaction(action: action)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let reply = TransactionReply(continuation)
             controller.request(transaction) { error in
-                if let error { continuation.resume(throwing: error) } else { continuation.resume() }
+                Task { @MainActor in reply.complete(error) }
+            }
+            reply.timeout = Task { @MainActor in
+                do { try await Task.sleep(for: .seconds(5)) }
+                catch { return }
+                reply.complete(WatchVoiceFailure.callkit)
             }
         }
     }
@@ -565,11 +748,14 @@ extension WatchCallKit: @preconcurrency CXProviderDelegate {
     func providerDidReset(_ provider: CXProvider) {
         steps.append("reset"); audioActive = false; callID = nil
         if let waiter = activationWaiter { activationWaiter = nil; waiter.resume(throwing: WatchVoiceFailure.callkit) }
-        if let waiter = deactivationWaiter { deactivationWaiter = nil; waiter.resume() }
         onSystemEnd?()
     }
 
     func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
+        guard action.callUUID == callID, !startCancelled, !ending else {
+            action.fail()
+            return
+        }
         do { try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .voiceChat, options: []) }
         catch { lastError = "category"; action.fail(); return }
         provider.reportOutgoingCall(with: action.callUUID, startedConnectingAt: Date())
@@ -586,18 +772,18 @@ extension WatchCallKit: @preconcurrency CXProviderDelegate {
     }
 
     func provider(_ provider: CXProvider, perform action: CXSetMutedCallAction) {
+        guard action.callUUID == callID, !ending, !startCancelled else { action.fail(); return }
         action.fulfill()
         onSystemMute?(action.isMuted)
     }
 
     func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
         audioActive = true; steps.append("did_activate")
-        if let waiter = activationWaiter { activationWaiter = nil; waiter.resume() }
+        if !startCancelled, !ending, let waiter = activationWaiter { activationWaiter = nil; waiter.resume() }
     }
 
     func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {
         audioActive = false; steps.append("did_deactivate")
-        if let waiter = deactivationWaiter { deactivationWaiter = nil; waiter.resume() }
     }
 }
 /// Una conversación con Dot hecha desde el reloj: lo que dijo cada uno según la

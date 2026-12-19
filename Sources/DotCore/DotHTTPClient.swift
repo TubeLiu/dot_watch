@@ -64,7 +64,8 @@ public final class DotHTTPClient: Sendable {
         return try JSONValue.decode(data)
     }
 
-    func authenticatedRequest(_ url: URL, method: String = "GET", body: JSONValue? = nil) async throws -> (Data, HTTPURLResponse) {
+    func authenticatedRequest(_ url: URL, method: String = "GET", body: JSONValue? = nil,
+                              deadline: Duration? = nil) async throws -> (Data, HTTPURLResponse) {
         try EndpointPolicy.validateAuthenticated(url)
         var request = URLRequest(url: url)
         request.httpMethod = method
@@ -79,11 +80,13 @@ public final class DotHTTPClient: Sendable {
         }
         let label = DotHTTPDiagnostics.label(url), host = url.host ?? ""
         let metrics = DotHTTPMetricsCollector()
+        let started = ContinuousClock.now
         let data: Data, received: URLResponse
-        do { (data, received) = try await session.data(for: request, delegate: metrics) }
+        do { (data, received) = try await perform(request, metrics: metrics, deadline: deadline) }
         catch {
             var entry: [String: Any] = ["request": label, "host": host,
                                         "error": (error as? URLError).map { "network_\($0.code.rawValue)" } ?? "other"]
+            entry["elapsed_ms"] = Self.milliseconds(since: started)
             entry.merge(metrics.summary) { current, _ in current }
             DotHTTPDiagnostics.shared.record(entry)
             throw error
@@ -95,10 +98,45 @@ public final class DotHTTPClient: Sendable {
             "via": response.value(forHTTPHeaderField: "Via") ?? "",
             "cloudflare_ray": response.value(forHTTPHeaderField: "CF-Ray") != nil]
         if response.statusCode >= 400 { entry["error_body"] = DotHTTPDiagnostics.errorBodyPrefix(data) }
+        entry["elapsed_ms"] = Self.milliseconds(since: started)
         entry.merge(metrics.summary) { current, _ in current }
         DotHTTPDiagnostics.shared.record(entry)
         guard data.count <= 8 * 1024 * 1024 else { throw DotError.invalidResponse }
         return (data, response)
+    }
+
+    /// A total wall-clock budget for retryable, idempotent stop requests only.
+    /// Cancelling URLSession's async task cancels the request. The caller retains
+    /// the call ID and may retry if a response was lost. Never use this shortened
+    /// budget to silently retry an allocation whose result is unknown.
+    private func perform(_ request: URLRequest, metrics: DotHTTPMetricsCollector,
+                         deadline: Duration?) async throws -> (Data, URLResponse) {
+        guard let deadline else { return try await session.data(for: request, delegate: metrics) }
+        return try await withThrowingTaskGroup(of: HTTPResult.self) { group in
+            group.addTask { [session] in
+                let (data, response) = try await session.data(for: request, delegate: metrics)
+                return HTTPResult(data: data, response: response)
+            }
+            group.addTask {
+                try await Task.sleep(for: deadline)
+                throw URLError(.timedOut)
+            }
+            defer { group.cancelAll() }
+            guard let result = try await group.next() else { throw URLError(.cancelled) }
+            return (result.data, result.response)
+        }
+    }
+
+    // A completed URLResponse is immutable; it is consumed only after the
+    // URLSession task returns, and not modified by either child task.
+    private struct HTTPResult: @unchecked Sendable {
+        let data: Data
+        let response: URLResponse
+    }
+
+    private static func milliseconds(since start: ContinuousClock.Instant) -> Int {
+        let value = start.duration(to: .now).components
+        return Int(value.seconds * 1_000 + value.attoseconds / 1_000_000_000_000_000)
     }
 
     private static func check(_ response: URLResponse) throws {

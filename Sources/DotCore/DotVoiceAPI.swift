@@ -22,12 +22,18 @@ public struct DotVoiceConnection: Sendable, Equatable {
 /// WebRTC supplies the SDP; nothing here starts a generic assistant or changes Dot's instructions.
 public actor DotVoiceAPI {
     private let http: DotHTTPClient
+    private let stopDeadline: Duration?
     private var connection: DotVoiceConnection?
     private var operationInFlight = false
     private var attached = false
     private var uncertainAllocation = false
 
-    public init(http: DotHTTPClient) { self.http = http }
+    /// The optional shorter deadline applies only to STOP, including recovery.
+    /// Allocation and attach preserve their original timeout and ownership rules.
+    public init(http: DotHTTPClient, stopDeadline: Duration? = nil) {
+        self.http = http
+        self.stopDeadline = stopDeadline
+    }
 
     public func create(dot: DotIdentity, offerSDP: String) async throws -> DotVoiceConnection {
         guard connection == nil, !operationInFlight, !uncertainAllocation else { throw DotError.callAlreadyActive }
@@ -72,7 +78,7 @@ public actor DotVoiceAPI {
         guard connection == call, !operationInFlight else { throw DotError.callNotActive }
         operationInFlight = true
         defer { operationInFlight = false }
-        let (_, response) = try await http.authenticatedRequest(Self.actionURL(call, "stop"), method: "POST")
+        let (_, response) = try await http.authenticatedRequest(Self.actionURL(call, "stop"), method: "POST", deadline: stopDeadline)
         guard Self.stopped(response.statusCode) else { throw DotError.http(response.statusCode) }
         connection = nil
         attached = false
@@ -90,7 +96,7 @@ public actor DotVoiceAPI {
         operationInFlight = true
         defer { operationInFlight = false }
         let url = Self.base(dotID).appendingPathComponent(callID).appendingPathComponent("stop")
-        let (_, response) = try await http.authenticatedRequest(url, method: "POST")
+        let (_, response) = try await http.authenticatedRequest(url, method: "POST", deadline: stopDeadline)
         guard Self.stopped(response.statusCode) else { throw DotError.http(response.statusCode) }
     }
 

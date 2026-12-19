@@ -123,7 +123,7 @@ python3 tools/configurar_firma.py --equipo ABCDE12345 --prefijo com.example.dot
 3. 手表具备独立 Wi-Fi/蜂窝网络时，将 iPhone 置于不可达状态，再独立测试通话及释放。
 4. 分别验证网络切换、音频中断、连续拨打、重新登录/换号和设备之间的语音所有权交接。不要把模拟器或合成时钟的通过结果当作真机通过。
 
-当前手表传输仍存在单个 IPv4 UDP 候选、未实现 TURN/IPv6 候选回退及透明音频重连等限制；连接断开时未发送的语音可能丢失。手机/CarPlay 协调器会阻止未确认释放时的替换会话。手表当前会尝试重放上次清理，但上次释放失败时也存在清除旧 journal 后继续尝试的路径；不能将其描述成所有失败均严格阻止重拨。需要核对服务端与本地释放状态，尤其是未知 call ID 的情况。
+当前手表传输仍存在单个 IPv4 UDP 候选、未实现 TURN/IPv6 候选回退及透明音频重连等限制；连接断开时未发送的语音可能丢失。手机/CarPlay 协调器会阻止未确认释放时的替换会话。本优化分支的手表实现已改为保留未确认的释放 journal，待本机音频、系统通话和服务端都确认释放后才允许正常重拨；未知 call ID 仍需调查，不能自动忽略。该行为及耗时优化尚待真机验收。见 [Watch 拨号/挂断延迟](docs/WATCH-LATENCY.md)。
 
 详见 [Watch 连接超时](docs/WATCH-CONNECTION-TIMEOUT.md)、[Watch 独立语音](docs/WATCH-STANDALONE.md) 和 [诊断设计](docs/WATCH-VOICE.md)。
 

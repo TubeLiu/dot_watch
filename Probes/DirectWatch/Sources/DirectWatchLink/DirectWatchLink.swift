@@ -33,6 +33,7 @@ public final class DirectWatchLink: Sendable {
         var consent: ICEConsent?
         var failureCode = "none"
         var connectedAt: Duration?
+        var milestones: [String: Int] = [:]
         var closed = false
         var audioHandler: (@Sendable (WatchOpusPacket) -> Void)?
         var eventHandler: (@Sendable (Data) -> Void)?
@@ -43,7 +44,15 @@ public final class DirectWatchLink: Sendable {
     }
     private let state = Mutex(State())
 
-    public init() throws { certificate = try WebRTCCertificate.generateSelfSigned() }
+    public init() throws {
+        certificate = try WebRTCCertificate.generateSelfSigned()
+        mark("certificate_ready")
+    }
+
+    private func mark(_ label: String) {
+        let time = now.components
+        state.withLock { $0.milestones[label] = Int(time.seconds * 1_000 + time.attoseconds / 1_000_000_000_000_000) }
+    }
 
     public var offer: String {
         let transport = [
@@ -117,6 +126,7 @@ public final class DirectWatchLink: Sendable {
         }
         guard accepted else { connection.close(); wire.close(); throw LinkError.closed }
         wire.start()
+        mark("udp_started")
     }
 
     public func connect() async throws {
@@ -125,12 +135,15 @@ public final class DirectWatchLink: Sendable {
             return (wire, connection)
         }) else { throw LinkError.closed }
         try await wait { wire.ready }
+        mark("udp_ready")
         try await connection.establishICEConnectivity(timeout: .seconds(10))
+        mark("ice_ready")
         state.withLock { $0.consent?.start(at: now) }
         startConsentChecks(wire: wire)
         if connection.state == .new || connection.state == .connecting { try connection.start() }
         try await wait { connection.state == .connected }
         guard connection.remoteFingerprint != nil, connection.isMediaReady else { throw LinkError.transport }
+        mark("dtls_media_ready")
         let consumer = try connection.claimDataChannelEvents()
         let task = Task { [weak self] in
             do {
@@ -165,6 +178,7 @@ public final class DirectWatchLink: Sendable {
         _ = try connection.openDataChannel(label: "oai-events")
         try await wait { self.state.withLock { $0.channelOpen } }
         state.withLock { $0.connectedAt = now }
+        mark("data_channel_ready")
     }
 
     public func setHandlers(audio: @escaping @Sendable (WatchOpusPacket) -> Void,
@@ -232,11 +246,12 @@ public final class DirectWatchLink: Sendable {
     public var diagnostics: [String: Any] {
         let current = now
         let snapshot = state.withLock { value in
-            (value.connection, value.wire, value.failureCode, value.channelOpen, value.consent, value.connectedAt)
+            (value.connection, value.wire, value.failureCode, value.channelOpen, value.consent, value.connectedAt, value.milestones)
         }
         let wire = snapshot.1?.diagnostics ?? [:]
         let age = snapshot.5.map { current - $0 } ?? .zero
-        return ["failure_code": snapshot.2,
+        return ["latency_milestones_ms": snapshot.6,
+                "failure_code": snapshot.2,
                 "protocol_failure": snapshot.0?.terminalFailure.map(Self.safeCode) ?? "none",
                 "connection_state": snapshot.0?.state.label ?? "uninitialized",
                 "data_channel_open": snapshot.3,
