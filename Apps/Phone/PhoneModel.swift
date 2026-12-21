@@ -39,10 +39,25 @@ extension PhoneModel: CarPlaySessionOwner {
     private var setupStep = "not_started"
     private var setupFailure: String?
     private var privateCredentialsCached = false
+    private var watchHintStatus = "no_request_this_launch"
+    private var watchHintAt: Date?
+    private var watchPushStatus = "not_started"
+    private var watchPushAt: Date?
+    private var watchContextStatus = "not_started"
+    private var watchContextAt: Date?
+    private var watchContextTask: Task<Void, Never>?
+    #if PERSONAL_DIAGNOSTICS
+    private var watchContextTarget: DotVoiceVerification.ContextTarget?
+    #endif
+    private var watchVerifiedAt: Date?
+    private var watchSyncJoinedRefresh = false
     private let signInPresenter = OpenAISignInPresenter()
     private let watchBridge = PhoneCharacterBridge()
     #if PERSONAL_DIAGNOSTICS
     private var watchMedia: RemoteWatchMedia?
+    private var refreshingForWatch = false
+    private var recoveringHint = false
+    private var verifiedForWatch: (tokenHash: String, accountHash: String, until: ContinuousClock.Instant)?
     #endif
 
     private init() {
@@ -57,6 +72,11 @@ extension PhoneModel: CarPlaySessionOwner {
         #if PERSONAL_DIAGNOSTICS
         watchBridge.onVoiceControl = { [weak self] request, reply in
             Task { @MainActor in await self?.receiveWatchControl(request, reply: reply) }
+        }
+        watchBridge.onHintPublication = { [weak self] status in
+            self?.watchPushStatus = status
+            self?.watchPushAt = Date()
+            self?.saveDiagnostics()
         }
         watchBridge.onPrivateWatchControl = { [weak self] request, reply in
             Task { @MainActor in
@@ -83,6 +103,12 @@ extension PhoneModel: CarPlaySessionOwner {
         guard !ReadmeDemo.enabled else { return }
         guard !busy, state == .idle else { return }
         busy = true
+        #if PERSONAL_DIAGNOSTICS
+        refreshingForWatch = true
+        defer { refreshingForWatch = false }
+        verifiedForWatch = nil; watchVerifiedAt = nil
+        watchPushStatus = "verifying"; watchPushAt = nil
+        #endif
         setupStep = "credential_import"
         setupFailure = nil
         defer { busy = false; saveDiagnostics() }
@@ -95,7 +121,7 @@ extension PhoneModel: CarPlaySessionOwner {
             guard let credentials = try CredentialStore.read() else {
                 privateCredentialsCached = false
                 try watchBridge.clear()
-                message = browserSetupAvailable ? "请在 Safari 中登录自己的 ChatGPT 账号，再连接 Dot。" : "请连接 Mac，完成此诊断版的登录。"
+                message = browserSetupAvailable ? "请在 Safari 中登录自己的 ChatGPT 账号，再连接 Dot。" : "请连接 Mac 完成登录。"
                 return
             }
             privateCredentialsCached = true
@@ -105,11 +131,19 @@ extension PhoneModel: CarPlaySessionOwner {
             syncCharacter(cache)
             let http = DotHTTPClient(credentials: credentials)
             setupStep = "dot_discovery"
-            let dot = try await http.discover()
+            let selected = try await http.discoverForPhoneSetup()
             setupStep = "conversation_verification"
-            try await http.verifyThread(dot)
+            let verified = try await DotVoiceVerification.run(hint: nil) { selected } verify: { target in
+                try await DotVoiceVerification.boundedRead { try await http.verifyThread(target) }
+            }
+            let dot = verified.dot
+            watchVerifiedAt = Date()
+            verifiedForWatch = (DotHTTPClient.sha256(Data(credentials.accessToken.utf8)),
+                                PairedAppearance.hash(Data(credentials.accountID.utf8)),
+                                .now.advanced(by: .seconds(300)))
             self.http = http
             self.dot = dot
+            publishVerifiedHint(verified, credentials: credentials, http: http)
             let coordinator = DotSessionCoordinator(signaling: DotVoiceAPI(http: http))
             coordinator.onChange = { [weak self] value in
                 self?.state = value
@@ -254,12 +288,112 @@ extension PhoneModel: CarPlaySessionOwner {
 
     func end() { coordinator?.end() }
     #if PERSONAL_DIAGNOSTICS
+    private func publishVerifiedHint(_ verified: DotVoiceVerification, credentials: ChatGPTCredentials, http: DotHTTPClient) {
+        let dot = verified.dot
+        do {
+            guard let grant = try PrivateWatchKeychain.record()?.grant, grant.owner == .watch,
+                  let current = watchBridge.currentPairing, VoiceControl.pairingMatches(grant.pairing, current) else {
+                watchPushStatus = "no_matching_grant"; return
+            }
+            let hint = try PrivateWatchPush(dot, grant: grant, credentials: credentials)
+            try watchBridge.publishHint(hint, for: grant)
+            // Start preparing the verified personal room on the phone while the
+            // watch may still be asleep. No voice allocation, microphone or SDP.
+            let target = DotVoiceVerification.ContextTarget(dot)
+            if let last = watchContextAt, (0..<30).contains(Date().timeIntervalSince(last)),
+               watchContextTarget == target, ["accepted", "pending"].contains(watchContextStatus) { return }
+            watchContextTarget = target
+            watchContextTask?.cancel()
+            watchContextAt = Date(); watchContextStatus = "pending"
+            watchContextTask = Task { [weak self] in
+                guard let self, !Task.isCancelled, self.state == .idle,
+                      (try? PrivateWatchKeychain.record()?.grant) == grant,
+                      let pairing = self.watchBridge.currentPairing,
+                      VoiceControl.pairingMatches(grant.pairing, pairing) else {
+                    if !Task.isCancelled { self?.watchContextStatus = "skipped"; self?.saveDiagnostics() }
+                    return
+                }
+                let result = await http.prepareContext(for: verified)
+                guard !Task.isCancelled else { return }
+                self.watchContextStatus = result.outcome
+                self.watchContextAt = Date()
+                self.saveDiagnostics()
+            }
+        } catch { watchPushStatus = "push_unavailable" }
+    }
+
+    /// Share a recent verified hint or make a bounded read for the current grant.
+    /// This request cannot take ownership, load credentials from another source,
+    /// start a call, stop CarPlay or replace the Watch sign-in.
+    private func replyWithThreadHint(_ request: PrivateWatchMessage, reply: PrivateWatchReply) async {
+        watchHintAt = Date()
+        defer { saveDiagnostics() }
+        do {
+            let limit = ContinuousClock.now.advanced(by: .seconds(2))
+            while refreshingForWatch && verifiedForWatch == nil && ContinuousClock.now < limit {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            guard state == .idle, (!busy || refreshingForWatch), let grant = request.grant,
+                  try PrivateWatchKeychain.record()?.grant == grant,
+                  let pairing = watchBridge.currentPairing, VoiceControl.pairingMatches(grant.pairing, pairing),
+                  let credentials = try CredentialStore.read(),
+                  pairing.appearance?.accountHash == PairedAppearance.hash(Data(credentials.accountID.utf8))
+            else { throw PrivateWatchError.stale }
+            let selected: DotIdentity
+            if let ready = verifiedForWatch, ready.until > .now, let dot,
+               ready.accountHash == pairing.appearance?.accountHash,
+               ready.tokenHash == DotHTTPClient.sha256(Data(credentials.accessToken.utf8)) {
+                selected = dot
+            } else {
+                // The phone may have been woken by the Watch without its UI
+                // loading. Only perform GETs. Never trigger setup or handover.
+                guard !busy, !recoveringHint, ContinuousClock.now < limit else { throw PrivateWatchError.busy }
+                recoveringHint = true
+                defer { recoveringHint = false }
+                let read = DotHTTPClient(credentials: credentials, recordDiagnostics: false)
+                selected = try await DotVoiceVerification.boundedRead(limit: ContinuousClock.now.duration(to: limit)) {
+                    let current = try await read.discover()
+                    guard pairing.appearance?.dotHash == PairedAppearance.hash(Data(current.dotID.utf8))
+                    else { throw PrivateWatchError.stale }
+                    try await read.verifyThread(current)
+                    return current
+                }
+                guard !busy, state == .idle, watchBridge.currentPairing == pairing,
+                      try PrivateWatchKeychain.record()?.grant == grant,
+                      let current = try CredentialStore.read(), current.accountID == credentials.accountID,
+                      current.accessToken == credentials.accessToken else { throw PrivateWatchError.stale }
+            }
+            let hint = try PrivateWatchHint.seal(selected, for: request, credentials: credentials)
+            watchHintStatus = "foreground_hint_sent"
+            reply.send(PrivateWatchMessage(.hintReply, requestID: request.requestID, hint: hint))
+        } catch {
+            watchHintStatus = "foreground_hint_unavailable"
+            reply.send(PrivateWatchMessage(.failed, requestID: request.requestID, error: .stale))
+        }
+    }
+
     private func receivePrivateWatchControl(_ request: PrivateWatchMessage, reply: PrivateWatchReply) async {
+        if request.kind == .hintRequest {
+            await replyWithThreadHint(request, reply: reply)
+            return
+        }
         guard request.kind == .sync, let publicKey = request.publicKey else {
             reply.send(PrivateWatchMessage(.failed, requestID: request.requestID, error: .invalid)); return
         }
-        if !configured, !busy, state == .idle { await load() }
-        guard configured, !busy, let pairing = watchBridge.currentPairing, pairing.appearance != nil else {
+        // If setup was already in progress, an explicit sync can join it. Never
+        // interrupt another sync or a handover, or add a phone wait to dial.
+        let joinedRefresh = refreshingForWatch
+        if joinedRefresh {
+            let limit = ContinuousClock.now.advanced(by: .seconds(6))
+            while refreshingForWatch && ContinuousClock.now < limit && !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+        } else if !configured, !busy, state == .idle { await load() }
+        watchSyncJoinedRefresh = joinedRefresh
+        watchHintAt = Date()
+        guard !Task.isCancelled, configured, !busy, let pairing = watchBridge.currentPairing, pairing.appearance != nil else {
+            watchHintStatus = refreshingForWatch ? "refresh_timeout" : (busy ? "busy" : "not_configured")
+            saveDiagnostics()
             reply.send(PrivateWatchMessage(.failed, requestID: request.requestID, error: .setup)); return
         }
         busy = true
@@ -284,12 +418,22 @@ extension PhoneModel: CarPlaySessionOwner {
                       previous.pairing.appearance?.sameDot(as: pairing.appearance!) == true else { throw PrivateWatchError.busy }
             }
             let grant = try PrivateWatchGrant(generation: (previous?.generation ?? 0) + 1, pairing: pairing, owner: .watch, recipient: publicKey)
-            let envelope = try PrivateWatchEnvelope.seal(credentials, for: grant)
+            let omission: String?
+            if let ready = verifiedForWatch {
+                if ready.until <= .now { omission = "expired" }
+                else if ready.accountHash != pairing.appearance?.accountHash { omission = "account_changed" }
+                else if ready.tokenHash != DotHTTPClient.sha256(Data(credentials.accessToken.utf8)) { omission = "credential_changed" }
+                else { omission = nil }
+            } else { omission = "not_verified" }
+            let envelope = try PrivateWatchEnvelope.seal(credentials, for: grant, verifiedDot: omission == nil ? dot : nil)
             // Persist ownership BEFORE delivery, including timeout/lost-reply cases.
             try PrivateWatchKeychain.save(PrivateWatchRecord(grant: grant, credential: nil))
-            watchStatus = "语音已转到手表，可以锁定 iPhone"
+            watchHintAt = Date()
+            watchHintStatus = envelope.sealedThread != nil ? "included_in_reply" : (omission ?? "dot_changed")
+            watchStatus = envelope.sealedThread != nil ? "语音和会话信息已发给手表" : "语音已转到手表，可以锁定 iPhone"
             reply.send(PrivateWatchMessage(.grant, requestID: request.requestID, grant: grant, envelope: envelope))
         } catch {
+            watchHintAt = Date(); watchHintStatus = "sync_failed"
             reply.send(PrivateWatchMessage(.failed, requestID: request.requestID, error: (error as? PrivateWatchError) ?? .setup))
         }
     }
@@ -300,6 +444,10 @@ extension PhoneModel: CarPlaySessionOwner {
         let reply = try await PrivateWatchChannel.send(PrivateWatchMessage(.revoke, grant: revoked))
         guard reply.kind == .ack, reply.grant == revoked else { throw PrivateWatchError.release }
         try PrivateWatchKeychain.save(PrivateWatchRecord(grant: revoked, credential: nil))
+        watchContextTask?.cancel(); watchContextTask = nil
+        watchContextTarget = nil; watchContextAt = nil; watchContextStatus = "revoked"
+        watchBridge.clearHint()
+        watchPushStatus = "revoked"
         watchStatus = "语音已转到 iPhone，重新同步登录后可在手表上通话"
     }
 
@@ -372,6 +520,13 @@ extension PhoneModel: CarPlaySessionOwner {
             try CredentialStore.delete()
             try IdentityStore.delete()
             http = nil; dot = nil; coordinator = nil; cache = nil
+            #if PERSONAL_DIAGNOSTICS
+            verifiedForWatch = nil; watchVerifiedAt = nil
+            watchContextTask?.cancel(); watchContextTask = nil
+            watchContextTarget = nil; watchContextAt = nil; watchContextStatus = "reset"
+            watchPushAt = nil; watchPushStatus = "reset"
+            watchHintAt = nil; watchHintStatus = "reset"; watchSyncJoinedRefresh = false
+            #endif
             character = nil; configured = false; identity = nil; message = nil
             privateCredentialsCached = false; setupStep = "signed_out"; setupFailure = nil
             inputEvents = 0; outputEvents = 0
@@ -397,6 +552,7 @@ extension PhoneModel: CarPlaySessionOwner {
     }
 
     private func safeFailure(_ error: Error) -> String {
+        if error as? DotError == .timeout { return "identity_timeout" }
         if case .http(let status) = error as? DotError { return "http_\(status)" }
         if let error = error as? URLError { return "network_\(error.code.rawValue)" }
         return "setup_error"
@@ -413,6 +569,14 @@ extension PhoneModel: CarPlaySessionOwner {
             "carplay_template_accepted": carPlayTemplateAccepted.map(JSONValue.bool) ?? .null,
             "private_credentials_cached": .bool(privateCredentialsCached),
             "setup_step": .string(setupStep),
+            "watch_context_prepare": .string(watchContextStatus),
+            "watch_context_prepare_at": watchContextAt.map { .string($0.ISO8601Format(.init(includingFractionalSeconds: true))) } ?? .null,
+            "watch_hint_push": .string(watchPushStatus),
+            "watch_hint_push_at": watchPushAt.map { .string($0.ISO8601Format(.init(includingFractionalSeconds: true))) } ?? .null,
+            "watch_hint_reply": .string(watchHintStatus),
+            "watch_hint_reply_at": watchHintAt.map { .string($0.ISO8601Format(.init(includingFractionalSeconds: true))) } ?? .null,
+            "watch_verified_at": watchVerifiedAt.map { .string($0.ISO8601Format(.init(includingFractionalSeconds: true))) } ?? .null,
+            "watch_sync_joined_refresh": .bool(watchSyncJoinedRefresh),
             "setup_failure": setupFailure.map(JSONValue.string) ?? .null,
             "authentic_character_loaded": .bool(character != nil),
             "state": .string(String(describing: state)),

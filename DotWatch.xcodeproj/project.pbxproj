@@ -1098,7 +1098,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 5;
+				CURRENT_PROJECT_VERSION = 25;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DOT_OPENAI_CLIENT_ID = "";
 				DOT_OPENAI_REDIRECT_URI = "dev.dotwatch.app.auth://signin/oauth/callback";
@@ -1285,7 +1285,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 5;
+				CURRENT_PROJECT_VERSION = 25;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DOT_OPENAI_CLIENT_ID = "";
 				DOT_OPENAI_REDIRECT_URI = "dev.dotwatch.app.auth://signin/oauth/callback";
@@ -1408,7 +1408,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 5;
+				CURRENT_PROJECT_VERSION = 25;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DOT_OPENAI_CLIENT_ID = "";
 				DOT_OPENAI_REDIRECT_URI = "dev.dotwatch.app.auth://signin/oauth/callback";
@@ -1507,7 +1507,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 5;
+				CURRENT_PROJECT_VERSION = 25;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DOT_OPENAI_CLIENT_ID = "";
 				DOT_OPENAI_REDIRECT_URI = "dev.dotwatch.app.auth://signin/oauth/callback";
@@ -1602,7 +1602,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 5;
+				CURRENT_PROJECT_VERSION = 25;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DOT_OPENAI_CLIENT_ID = "";
 				DOT_OPENAI_REDIRECT_URI = "dev.dotwatch.app.auth://signin/oauth/callback";
@@ -1759,7 +1759,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 5;
+				CURRENT_PROJECT_VERSION = 25;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DOT_OPENAI_CLIENT_ID = "";
 				DOT_OPENAI_REDIRECT_URI = "dev.dotwatch.app.auth://signin/oauth/callback";
@@ -1840,7 +1840,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 5;
+				CURRENT_PROJECT_VERSION = 25;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DOT_OPENAI_CLIENT_ID = "";
 				DOT_OPENAI_REDIRECT_URI = "dev.dotwatch.app.auth://signin/oauth/callback";

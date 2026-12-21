@@ -24,7 +24,16 @@ import DotCompanion
             return
         }
         do {
-            #if !PERSONAL_DIAGNOSTICS
+            #if PERSONAL_DIAGNOSTICS
+            // The phone hint can arrive during allocation. Replace that
+            // transient journal snapshot once teardown has settled.
+            voice.onReleaseFinished = { [weak self] recovering in
+                guard let self else { return }
+                let stored = (try? PrivateWatchKeychain.record())?.credential != nil
+                self.saveReadiness(voiceAvailable: self.watchSignInReady, credentialsStored: stored)
+                if recovering && !self.voice.busy { self.refresh() }
+            }
+            #else
             try PrivateWatchKeychain.clearPublicUpgrade()
             #endif
             store = try WatchCharacterStore(directory: URL.applicationSupportDirectory.appendingPathComponent("DotCharacter", isDirectory: true))
@@ -41,7 +50,11 @@ import DotCompanion
             message = "正在连接 iPhone…"; return
         }
         phoneReachable = session.isReachable
-        if let context = session.receivedApplicationContext["dot-character-state"] as? Data { receive(context) }
+        let context = session.receivedApplicationContext
+        if let state = context["dot-character-state"] as? Data { receive(state) }
+        #if PERSONAL_DIAGNOSTICS
+        if let data = context[PrivateWatchPush.contextKey] as? Data { receiveHint(data) }
+        #endif
         #if PERSONAL_DIAGNOSTICS
         // An explicit phone handover must not be undone by automatic refresh.
         if !watchSignInReady, !voice.busy, (try? PrivateWatchKeychain.record()) == nil {
@@ -94,21 +107,47 @@ import DotCompanion
             store?.context.map { VoiceControl.pairingMatches(record.grant.pairing, $0) } == true
         } ?? false
         let voiceAvailable = watchSignInReady
+        if voiceAvailable, let pairing = store?.context {
+            voice.recoverUnusedPreparation(pairing)
+        }
         #else
         let credentialsStored = false, voiceAvailable = false
         #endif
         message = character == nil ? "在 iPhone 上打开 Dot 以同步。" : "Dot 已保存到手表"
-        let report: [String: Any] = ["schema": 2, "authentic_character_loaded": character != nil,
+        saveReadiness(voiceAvailable: voiceAvailable, credentialsStored: credentialsStored)
+    }
+
+    private func saveReadiness(voiceAvailable: Bool, credentialsStored: Bool) {
+        var report: [String: Any] = ["schema": 2, "authentic_character_loaded": character != nil,
                                     "voice_available": voiceAvailable, "credentials_stored": credentialsStored,
                                     "build": Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"]
+        #if PERSONAL_DIAGNOSTICS
+        report["phone_push_receipt"] = voice.pushStatus
+        // Report only whether cleanup is pending. A missing journal cannot
+        // prove how a previous process ended or what the server acknowledged.
+        do {
+            if let entry = try PrivateWatchKeychain.journal() {
+                report["voice_journal_state"] = entry.callID == nil ? "unresolved" : "known_target"
+            } else { report["voice_journal_state"] = "clear" }
+        } catch { report["voice_journal_state"] = "unavailable" }
+        report["updated_at"] = Date().ISO8601Format(.init(includingFractionalSeconds: true))
+        #endif
         if let data = try? JSONSerialization.data(withJSONObject: report, options: .sortedKeys) {
             try? CompanionStorage.write(data, to: URL.documentsDirectory.appendingPathComponent("diagnostics.json"))
         }
     }
 
     #if PERSONAL_DIAGNOSTICS
+    private func receiveHint(_ data: Data) {
+        guard !syncingSignIn, let pairing = voicePairing, data.count <= 2048,
+              let push = try? JSONDecoder().decode(PrivateWatchPush.self, from: data) else { return }
+        voice.acceptPush(push, for: pairing)
+        saveReadiness(voiceAvailable: watchSignInReady, credentialsStored: (try? PrivateWatchKeychain.record()?.credential) != nil)
+    }
+
     func syncSignIn() async {
         guard !syncingSignIn, voice.canSyncSignIn else { return }
+        voice.resetVerification(reason: .sync)
         syncingSignIn = true; signInMessage = "正在连接手表…"
         defer { syncingSignIn = false }
         do {
@@ -116,14 +155,16 @@ import DotCompanion
             let response = try await PrivateWatchChannel.send(PrivateWatchMessage(.sync, publicKey: key.publicKey.rawRepresentation))
             guard response.kind == .grant, let grant = response.grant, let envelope = response.envelope else { throw PrivateWatchError.invalid }
             try grant.follows(PrivateWatchKeychain.record()?.grant)
-            let value = try envelope.open(with: key, grant: grant)
+            let (value, hint) = try envelope.openForSync(with: key, grant: grant)
             // This correlated response is from the paired app, like its context.
             receive(try grant.pairing.encoded())
             guard store?.context == grant.pairing else { throw PrivateWatchError.stale }
             try PrivateWatchKeychain.save(PrivateWatchRecord(grant: grant, credential: value))
             updateImage()
-            signInMessage = "手表已连接，可以锁定 iPhone。"
+            let accepted = voice.acceptPhoneHint(hint, for: grant.pairing)
+            signInMessage = accepted ? "手表已连接，会话信息已同步。" : "手表已连接，拨号前会自行核对会话。"
         } catch {
+            voice.phoneSyncFailed()
             signInMessage = "请在 iPhone 上打开 Dot，再轻点「连接手表」。"
         }
     }
@@ -132,6 +173,7 @@ import DotCompanion
         guard message.kind == .revoke, let grant = message.grant, !syncingSignIn else {
             reply.send(PrivateWatchMessage(.failed, requestID: message.requestID, error: .busy)); return
         }
+        voice.resetVerification(reason: .handover)
         syncingSignIn = true
         defer { syncingSignIn = false }
         do {
@@ -159,10 +201,25 @@ import DotCompanion
     }
     nonisolated func session(_ session: WCSession, didReceiveApplicationContext applicationContext: [String: Any]) {
         guard let data = applicationContext["dot-character-state"] as? Data else { return }
-        Task { @MainActor [weak self] in self?.receive(data) }
+        #if PERSONAL_DIAGNOSTICS
+        let hint = applicationContext[PrivateWatchPush.contextKey] as? Data
+        #endif
+        Task { @MainActor [weak self] in
+            self?.receive(data)
+            #if PERSONAL_DIAGNOSTICS
+            if let hint { self?.receiveHint(hint) }
+            #endif
+        }
     }
     nonisolated func session(_ session: WCSession, didReceiveMessageData messageData: Data) {
         guard messageData.count <= 4096 else { return }
+        #if PERSONAL_DIAGNOSTICS
+        if messageData.starts(with: PrivateWatchPush.prefix) {
+            let hint = Data(messageData.dropFirst(PrivateWatchPush.prefix.count))
+            Task { @MainActor [weak self] in self?.receiveHint(hint) }
+            return
+        }
+        #endif
         Task { @MainActor [weak self] in self?.receive(messageData) }
     }
     nonisolated func session(_ session: WCSession, didReceiveMessageData messageData: Data,

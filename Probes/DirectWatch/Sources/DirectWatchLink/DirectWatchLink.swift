@@ -12,9 +12,40 @@ public struct WatchOpusPacket: Sendable {
     public let payload: Data
 }
 
+struct VoiceControlChannel: Sendable {
+    enum Message: Sendable {
+        case bootstrap(Data), userHangup
+
+        func send(on id: UInt16, via connection: WebRTCConnection) throws {
+            let frame: Data
+            switch self {
+            case .bootstrap(let data): frame = data
+            case .userHangup:
+                frame = Data(#"{"type":"application.event","event":{"type":"application.call.user_hangup"}}"#.utf8)
+            }
+            try connection.send([UInt8](frame), on: id, binary: false)
+        }
+    }
+
+    private enum Phase { case open, submitted, ended }
+    private var phase = Phase.open
+    private let id: UInt16
+    init(id: UInt16) { self.id = id }
+
+    mutating func reserve(_ message: Message) -> UInt16? {
+        switch (phase, message) {
+        case (.open, .bootstrap(let data)) where !data.isEmpty && data.count <= 4096: phase = .submitted
+        case (.submitted, .userHangup): phase = .ended
+        default: return nil
+        }
+        return id
+    }
+}
+
 /// Authenticated UDP WebRTC adapter. Audio capture and session ownership stay
 /// with the app; this adapter never stores credentials or microphone samples.
 public final class DirectWatchLink: Sendable {
+    static let audioSSRC: UInt32 = 7_321_664
     private let clockStart = ContinuousClock.now
     private var now: Duration { clockStart.duration(to: .now) }
     private let certificate: WebRTCCertificate
@@ -22,8 +53,10 @@ public final class DirectWatchLink: Sendable {
     private let logger = Logger(label: "dot-watch-probe", factory: { _ in SwiftLogNoOpLogHandler() })
     private struct State: Sendable {
         var wire: DatagramWire?
+        var datagramsStarted = false
         var connection: WebRTCConnection?
         var channelOpen = false
+        var control: VoiceControlChannel?
         var eventCount = 0
         var rtpPackets = 0
         var markerSeen = false
@@ -35,6 +68,7 @@ public final class DirectWatchLink: Sendable {
         var connectedAt: Duration?
         var milestones: [String: Int] = [:]
         var closed = false
+        var draining = false
         var audioHandler: (@Sendable (WatchOpusPacket) -> Void)?
         var eventHandler: (@Sendable (Data) -> Void)?
         var sequence = UInt16.random(in: 0...UInt16.max)
@@ -49,8 +83,8 @@ public final class DirectWatchLink: Sendable {
         mark("certificate_ready")
     }
 
-    private func mark(_ label: String) {
-        let time = now.components
+    private func mark(_ label: String, at instant: ContinuousClock.Instant = .now) {
+        let time = clockStart.duration(to: instant).components
         state.withLock { $0.milestones[label] = Int(time.seconds * 1_000 + time.attoseconds / 1_000_000_000_000_000) }
     }
 
@@ -63,13 +97,13 @@ public final class DirectWatchLink: Sendable {
                      "a=group:BUNDLE 0 1", "a=msid-semantic: WMS dot"] +
             ["m=audio 9 UDP/TLS/RTP/SAVPF 111", "c=IN IP4 0.0.0.0"] + transport +
             ["a=mid:0", "a=sendrecv", "a=rtcp-mux", "a=rtcp-rsize", "a=rtpmap:111 opus/48000/2",
-             "a=fmtp:111 minptime=10;useinbandfec=1", "a=msid:dot microphone", "a=ssrc:7321664 cname:dot"] +
+             "a=fmtp:111 minptime=10;useinbandfec=1", "a=msid:dot microphone", "a=ssrc:\(Self.audioSSRC) cname:dot"] +
             ["m=application 9 UDP/DTLS/SCTP webrtc-datachannel", "c=IN IP4 0.0.0.0"] + transport +
             ["a=mid:1", "a=sctp-port:5000", "a=max-message-size:65536"]
         return lines.joined(separator: "\r\n") + "\r\n"
     }
 
-    public func accept(_ answer: String) throws {
+    public func accept(_ answer: String, deferDatagrams: Bool = false) throws {
         let parsed = try Answer(answer)
         let wire = DatagramWire(host: parsed.host, port: parsed.port)
         let ice = ICECredentials(localUfrag: credentials.localUfrag, localPassword: credentials.localPassword,
@@ -90,7 +124,7 @@ public final class DirectWatchLink: Sendable {
             guard packet.bytes.count >= 12, !packet.payload.isEmpty, packet.payload.count <= 1275 else { return }
             let ssrc = packet.bytes[8..<12].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
             let handler = self?.state.withLock { value -> (@Sendable (WatchOpusPacket) -> Void)? in
-                guard !value.closed else { return nil }
+                guard !value.closed, !value.draining else { return nil }
                 guard value.remoteSSRC == nil || value.remoteSSRC == ssrc else { return nil }
                 value.remoteSSRC = ssrc
                 value.rtpPackets += 1
@@ -112,7 +146,12 @@ public final class DirectWatchLink: Sendable {
                 if case .failure = wire.send(bytes) { self.recordFailure("consent_send_failed") }
             case .forward:
                 do { try connection?.receive(data, remoteAddress: parsed.remoteEndpoint) }
-                catch { self.recordFailure(Self.safeCode(error)); wire.close() }
+                catch {
+                    // Late UDP after a completed shutdown must not cancel the
+                    // final outbound SCTP datagram while it is still queued.
+                    if connection?.state == .closed, self.state.withLock({ $0.draining }) { return }
+                    self.recordFailure(Self.safeCode(error)); wire.close()
+                }
             }
         }
         let accepted = state.withLock { value in
@@ -125,8 +164,20 @@ public final class DirectWatchLink: Sendable {
             return true
         }
         guard accepted else { connection.close(); wire.close(); throw LinkError.closed }
-        wire.start()
-        mark("udp_started")
+        if !deferDatagrams { _ = try startDatagrams() }
+    }
+
+    /// Only the peer that owns this answer can start its socket, once.
+    /// A deferred peer may already have a readiness waiter when it starts.
+    @discardableResult public func startDatagrams() throws -> ContinuousClock.Instant {
+        guard let wire = state.withLock({ value -> DatagramWire? in
+            guard !value.closed, !value.datagramsStarted, let wire = value.wire else { return nil }
+            value.datagramsStarted = true
+            return wire
+        }) else { throw LinkError.closed }
+        let instant = wire.start()
+        mark("udp_started", at: instant)
+        return instant
     }
 
     public func connect() async throws {
@@ -134,7 +185,7 @@ public final class DirectWatchLink: Sendable {
             guard let wire = value.wire, let connection = value.connection else { return nil }
             return (wire, connection)
         }) else { throw LinkError.closed }
-        try await wait { wire.ready }
+        try await wire.waitForReady()
         mark("udp_ready")
         try await connection.establishICEConnectivity(timeout: .seconds(10))
         mark("ice_ready")
@@ -145,29 +196,39 @@ public final class DirectWatchLink: Sendable {
         guard connection.remoteFingerprint != nil, connection.isMediaReady else { throw LinkError.transport }
         mark("dtls_media_ready")
         let consumer = try connection.claimDataChannelEvents()
+        // Only this local channel may carry the call's readiness signal.
+        let events = try connection.openDataChannel(label: "oai-events")
         let task = Task { [weak self] in
             do {
                 while let event = try await consumer.next() {
                     switch event {
-                    case .opened(let channel, _):
-                        if channel.label == "oai-events" { self?.state.withLock { $0.channelOpen = true } }
-                    case .message(_, _, let payload):
+                    case .opened(let channel, let direction):
+                        guard direction == .local, channel.id == events.id, channel.generation == events.generation else { continue }
+                        self?.state.withLock {
+                            guard !$0.closed, !$0.draining, $0.control == nil else { return }
+                            $0.control = VoiceControlChannel(id: channel.id)
+                            $0.channelOpen = true
+                        }
+                    case .message(let id, let generation, let payload):
+                        guard id == events.id, generation == events.generation else { continue }
                         let containsMarker = String(bytes: payload, encoding: .utf8)?.lowercased().contains("marigold") == true
                         let handler = self?.state.withLock { value -> (@Sendable (Data) -> Void)? in
-                            guard !value.closed else { return nil }
+                            guard !value.closed, !value.draining else { return nil }
                             value.eventCount += 1; value.markerSeen = value.markerSeen || containsMarker
                             return value.eventHandler
                         }
                         if payload.count <= 64 * 1024 { handler?(Data(payload)) }
-                    case .closed: self?.state.withLock {
-                        $0.channelOpen = false
-                        if !$0.closed, $0.failureCode == "none" { $0.failureCode = "data_channel_closed" }
-                    }
+                    case .closed(let event):
+                        guard event.channelID == events.id, event.generation == events.generation else { continue }
+                        self?.state.withLock {
+                            $0.channelOpen = false
+                            if !$0.closed, !$0.draining, $0.failureCode == "none" { $0.failureCode = "data_channel_closed" }
+                        }
                     }
                 }
                 self?.state.withLock {
                     $0.channelOpen = false
-                    if !$0.closed, $0.failureCode == "none" { $0.failureCode = "event_stream_ended" }
+                    if !$0.closed, !$0.draining, $0.failureCode == "none" { $0.failureCode = "event_stream_ended" }
                 }
             } catch {
                 self?.recordFailure(Self.safeCode(error))
@@ -175,15 +236,42 @@ public final class DirectWatchLink: Sendable {
             }
         }
         state.withLock { $0.eventTask = task }
-        _ = try connection.openDataChannel(label: "oai-events")
         try await wait { self.state.withLock { $0.channelOpen } }
         state.withLock { $0.connectedAt = now }
         mark("data_channel_ready")
     }
 
+    /// One bootstrap and at most one user hangup on the same local channel.
+    /// Reserve the send before handing it to SCTP. An ambiguous failure must
+    /// not trigger another bootstrap. Never hold the state mutex across I/O.
+    public func sendBootstrap(_ frame: Data) throws {
+        let wire = state.withLock { $0.wire }
+        wire?.beginActivation()
+        try sendControl(.bootstrap(frame))
+    }
+
+    public func finishActivation(at received: ContinuousClock.Instant) {
+        let wire = state.withLock { $0.wire }
+        wire?.finishActivation(at: received)
+    }
+    public func sendUserHangup() throws { try sendControl(.userHangup) }
+
+    private func sendControl(_ message: VoiceControlChannel.Message) throws {
+        let outgoing = state.withLock { value -> (WebRTCConnection, UInt16)? in
+            value.consent?.expire(at: now)
+            guard !value.closed, !value.draining, value.channelOpen, value.consent?.usable == true,
+                  value.failureCode == "none", let connection = value.connection, connection.state == .connected,
+                  value.wire?.failed == false, let id = value.control?.reserve(message) else { return nil }
+            return (connection, id)
+        }
+        guard let (connection, id) = outgoing else { throw LinkError.closed }
+        do { try message.send(on: id, via: connection) }
+        catch { recordFailure("control_send_failed"); throw LinkError.transport }
+    }
+
     public func setHandlers(audio: @escaping @Sendable (WatchOpusPacket) -> Void,
                             event: @escaping @Sendable (Data) -> Void) {
-        state.withLock { if !$0.closed { $0.audioHandler = audio; $0.eventHandler = event } }
+        state.withLock { if !$0.closed && !$0.draining { $0.audioHandler = audio; $0.eventHandler = event } }
     }
 
     /// One live 20 ms packet. Caller serializes encoding/pacing and drops stale
@@ -192,7 +280,7 @@ public final class DirectWatchLink: Sendable {
         guard !payload.isEmpty, payload.count <= 1275 else { throw LinkError.transport }
         let context = state.withLock { value -> (WebRTCConnection, UInt16, UInt32, Bool)? in
             value.consent?.expire(at: now)
-            guard !value.closed, value.channelOpen, value.consent?.usable == true,
+            guard !value.closed, !value.draining, value.channelOpen, value.consent?.usable == true,
                   let connection = value.connection else { return nil }
             let result = (connection, value.sequence, value.timestamp, value.firstPacket)
             value.sequence &+= 1; value.timestamp &+= 960; value.firstPacket = false
@@ -204,7 +292,7 @@ public final class DirectWatchLink: Sendable {
              UInt8(truncatingIfNeeded: value >> 8), UInt8(truncatingIfNeeded: value)]
         }
         var packet: [UInt8] = [0x80, first ? 0xef : 0x6f, UInt8(truncatingIfNeeded: sequence >> 8), UInt8(truncatingIfNeeded: sequence)]
-        packet += bytes(timestamp) + bytes(7321664) + Array(payload)
+        packet += bytes(timestamp) + bytes(Self.audioSSRC) + Array(payload)
         try connection.sendRTP(packet)
         state.withLock { if !$0.closed { $0.sentPackets += 1 } }
     }
@@ -220,7 +308,7 @@ public final class DirectWatchLink: Sendable {
         for (index, payload) in packets.enumerated() {
             guard healthy else { throw LinkError.closed }
             var packet: [UInt8] = [0x80, index == 0 ? 0xef : 0x6f, UInt8(truncatingIfNeeded: sequence >> 8), UInt8(truncatingIfNeeded: sequence)]
-            packet += bytes(timestamp) + bytes(7321664) + Array(payload)
+            packet += bytes(timestamp) + bytes(Self.audioSSRC) + Array(payload)
             try connection.sendRTP(packet)
             state.withLock { $0.sentPackets += 1 }
             sequence &+= 1; timestamp &+= 960
@@ -237,7 +325,7 @@ public final class DirectWatchLink: Sendable {
     public var healthy: Bool { state.withLock {
         $0.consent?.expire(at: now)
         if $0.consent?.expired == true, $0.failureCode == "none" { $0.failureCode = "consent_expired" }
-        return !$0.closed && $0.channelOpen && $0.failureCode == "none" && $0.consent?.usable == true &&
+        return !$0.closed && !$0.draining && $0.channelOpen && $0.failureCode == "none" && $0.consent?.usable == true &&
         $0.connection?.state == .connected && $0.wire?.failed != true
     } }
 
@@ -320,6 +408,67 @@ public final class DirectWatchLink: Sendable {
         }
     }
 
+    /// End an established call after capture and media delivery are gated.
+    /// Only protocol traffic can drain. HTTP STOP independently owns release.
+    public func finishHangup() async -> LinkHangup {
+        let start = ContinuousClock.now
+        let context = state.withLock { value -> (WebRTCConnection, DatagramWire, Bool)? in
+            value.consent?.expire(at: now)
+            guard !value.closed, !value.draining, value.channelOpen, value.consent?.usable == true,
+                  value.failureCode == "none", let connection = value.connection, let wire = value.wire,
+                  connection.state == .connected, !wire.failed else { return nil }
+            value.draining = true
+            value.audioHandler = nil; value.eventHandler = nil
+            return (connection, wire, value.sentPackets > 0)
+        }
+        defer { close() }
+        guard let (connection, wire, sentAudio) = context else {
+            return LinkHangup(start: start, result: .unavailable)
+        }
+        var report = LinkHangup(start: start, result: .failed)
+        if sentAudio {
+            do {
+                try connection.sendRTCP(Self.goodbye)
+                report.byeQueued = .now
+            } catch { report.byeRejected = true }
+        }
+        do {
+            try connection.shutdown()
+            report.shutdownStarted = .now
+        } catch { report.finished = .now; return report }
+        // The final SCTP response is queued on NWConnection asynchronously.
+        // A local cancel is never counted as a protocol close.
+        let deadline = start.advanced(by: .milliseconds(650))
+        var observedClosed = false
+        while true {
+            let phase = connection.state
+            let usable = state.withLock { value in
+                value.consent?.expire(at: now)
+                return !value.closed && value.consent?.usable == true
+            }
+            if let result = LinkHangup.outcome(failed: !usable || wire.failed || (phase.isTerminal && phase != .closed),
+                                               closed: observedClosed && phase == .closed, pending: wire.pending,
+                                               expired: .now >= deadline || Task.isCancelled) {
+                report.result = result
+                report.finished = .now
+                return report
+            }
+            observedClosed = phase == .closed
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    /// RFC 3550 compound packet for the same SSRC/CNAME advertised in the SDP.
+    /// Empty receiver report, padded SDES CNAME, then one BYE without a reason.
+    static var goodbye: [UInt8] {
+        let source = withUnsafeBytes(of: audioSSRC.bigEndian) { Array($0) }
+        var packet: [UInt8] = [0x80, 201, 0, 1] + source
+        packet += [0x81, 202, 0, 3] + source
+        packet += [1, 3, 100, 111, 116, 0, 0, 0]
+        packet += [0x81, 203, 0, 1] + source
+        return packet
+    }
+
     public func close() {
         let cleanup = state.withLock { value in
             value.closed = true
@@ -340,6 +489,23 @@ public final class DirectWatchLink: Sendable {
             if ContinuousClock.now >= deadline { throw LinkError.timeout }
             try await Task.sleep(for: .milliseconds(20))
         }
+    }
+}
+
+/// Protocol shutdown is independent of service-side call ownership.
+public struct LinkHangup: Sendable {
+    public enum Result: String, Sendable { case unavailable, failed, drained, timeout }
+    public let start: ContinuousClock.Instant
+    public fileprivate(set) var result: Result
+    public fileprivate(set) var byeQueued: ContinuousClock.Instant?
+    public fileprivate(set) var byeRejected = false
+    public fileprivate(set) var shutdownStarted: ContinuousClock.Instant?
+    public fileprivate(set) var finished: ContinuousClock.Instant?
+
+    static func outcome(failed: Bool, closed: Bool, pending: Int, expired: Bool) -> Result? {
+        if failed { return .failed }
+        if closed && pending == 0 { return .drained }
+        return expired ? .timeout : nil
     }
 }
 
@@ -395,10 +561,148 @@ private struct Answer {
     }
 }
 
+/// Timing only. A DTLS application record can contain SCTP control traffic.
+/// It is evidence of activity, never proof that the service accepted bootstrap.
+struct ActivationTraffic: Sendable {
+    private var start: ContinuousClock.Instant?
+    private var finish: ContinuousClock.Instant?
+    private var outbound: [ContinuousClock.Instant] = []
+    private var inbound: [ContinuousClock.Instant] = []
+    private var processed: ContinuousClock.Instant?
+    mutating func begin(at now: ContinuousClock.Instant = .now) {
+        if start == nil { start = now }
+    }
+    mutating func end(at time: ContinuousClock.Instant) { if finish == nil { finish = time } }
+    @discardableResult mutating func record(_ type: UInt8?, outgoing: Bool, at time: ContinuousClock.Instant = .now) -> Bool {
+        guard type == 23, let start, time >= start, finish == nil else { return false }
+        if outgoing {
+            guard outbound.count < 64 else { return false }
+            outbound.append(time)
+            return outbound.count == 1
+        }
+        if let sent = outbound.first, time >= sent, inbound.count < 64 { inbound.append(time) }
+        return false
+    }
+    mutating func didProcess(at time: ContinuousClock.Instant = .now) { processed = time }
+    var report: [String: Int] {
+        guard let start else { return [:] }
+        let sent = outbound.filter { $0 <= (finish ?? .now) }
+        let received = inbound.filter { $0 <= (finish ?? .now) }
+        func ms(_ instant: ContinuousClock.Instant) -> Int {
+            let d = start.duration(to: instant).components
+            return Int(d.seconds * 1000 + d.attoseconds / 1_000_000_000_000_000)
+        }
+        var values = ["outbound_count": sent.count, "inbound_count": received.count]
+        values["first_out_ms"] = sent.first.map(ms)
+        values["first_out_processed_ms"] = processed.map(ms)
+        values["first_in_ms"] = received.first.map(ms)
+        values["last_out_ms"] = sent.last.map(ms)
+        values["session_start_ms"] = finish.map(ms)
+        return values
+    }
+}
+
+/// The Network callback can win the race with the caller starting to wait.
+/// Buffer one outcome. Cancellation, timeout and terminal errors wake the wait.
+final class DatagramReadiness: Sendable {
+    private let event = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingOldest(1))
+
+    func finish(ready: Bool) {
+        event.continuation.yield(ready)
+        event.continuation.finish()
+    }
+
+    func wait(timeout: Duration = .seconds(15)) async throws {
+        try Task.checkCancellation()
+        let timer = Task { [event] in
+            do { try await Task.sleep(for: timeout) } catch { return }
+            event.continuation.finish()
+        }
+        defer { timer.cancel() }
+        for await ready in event.stream {
+            try Task.checkCancellation()
+            guard ready else { throw LinkError.transport }
+            return
+        }
+        try Task.checkCancellation()
+        throw LinkError.timeout
+    }
+}
+
+/// Only timing, allowlisted path categories and numeric system errors.
+/// No addresses, SSIDs, interface names or account information.
+struct UDPStartupTrace: Sendable {
+    struct Sample: Sendable {
+        let event: String
+        let instant: ContinuousClock.Instant
+        let status: String
+        let reason: String
+        let interface: String
+        let error: Int?
+    }
+    private var samples: [Sample] = []
+    private var started: ContinuousClock.Instant?
+    private var waiting: ContinuousClock.Instant?
+    private var firstWait: ContinuousClock.Instant?
+    private var lastExit: ContinuousClock.Instant?
+    private var finished: ContinuousClock.Instant?
+    private var reachedReady = false
+    private var total = Duration.zero
+    private var waits = 0
+    private var omitted = 0
+
+    mutating func record(_ event: String, at now: ContinuousClock.Instant = .now,
+                         status: String = "unknown", reason: String = "none",
+                         interface: String = "unknown", posix: Int? = nil) {
+        guard finished == nil else { return }
+        if event == "start" { started = now }
+        if event == "waiting", waiting == nil {
+            waiting = now
+            if firstWait == nil { firstWait = now }
+            waits += 1
+        }
+        let terminal = event == "ready" || event == "failed" || event == "cancelled"
+        if let began = waiting, terminal || event == "preparing" {
+            total += began.duration(to: now)
+            lastExit = now
+            waiting = nil
+        }
+        if terminal { finished = now; reachedReady = event == "ready" }
+        // Always retain the terminal event even on a flapping path.
+        guard samples.count < 23 || terminal else { omitted += 1; return }
+        samples.append(Sample(event: event, instant: now, status: status,
+                              reason: reason, interface: interface, error: posix))
+    }
+
+    func report(at now: ContinuousClock.Instant = .now) -> [String: Any] {
+        guard let origin = started ?? samples.first?.instant else { return [:] }
+        func ms(_ duration: Duration) -> Int {
+            let d = duration.components
+            return Int(d.seconds * 1000 + d.attoseconds / 1_000_000_000_000_000)
+        }
+        func offset(_ t: ContinuousClock.Instant) -> Int { ms(origin.duration(to: t)) }
+        let events = samples.map { event -> [String: Any] in
+            var values: [String: Any] = ["event": event.event, "at_ms": offset(event.instant),
+                                         "status": event.status, "reason": event.reason, "interface": event.interface]
+            if let code = event.error { values["posix"] = code }
+            return values
+        }
+        var values: [String: Any] = ["events": events, "omitted": omitted, "wait_count": waits,
+                                     "waiting_ms": ms(total + (waiting?.duration(to: now) ?? .zero)),
+                                     "started": started != nil, "ready": reachedReady]
+        if let firstWait { values["first_wait_ms"] = offset(firstWait) }
+        if let lastExit { values["last_wait_exit_ms"] = offset(lastExit) }
+        if let finished, reachedReady { values["ready_ms"] = offset(finished) }
+        return values
+    }
+}
+
 private final class DatagramWire: Sendable {
     private let connection: NWConnection
-    private let queue = DispatchQueue(label: "dev.dotwatch.app.transport-probe")
+    private let queue = DispatchQueue(label: "dev.dotwatch.app.transport-probe", qos: .userInitiated)
+    private let readiness = DatagramReadiness()
     private struct State: Sendable {
+        var trace = UDPStartupTrace()
         var ready = false
         var failed = false
         var closed = false
@@ -407,35 +711,90 @@ private final class DatagramWire: Sendable {
         var errorFamily = "none"
         var errorCode = 0
         var errorOperation = "none"
+        var activation = ActivationTraffic()
         var sentDatagrams = 0
         var receivedDatagrams = 0
         var interface = "unknown"
         var receiver: (@Sendable (Data) -> Void)?
     }
     private let state = Mutex(State())
-    init(host: NWEndpoint.Host, port: NWEndpoint.Port) { connection = NWConnection(host: host, port: port, using: .udp) }
-    var ready: Bool { state.withLock { $0.ready } }
+    init(host: NWEndpoint.Host, port: NWEndpoint.Port) {
+        let parameters = NWParameters.udp
+        #if os(watchOS)
+        parameters.serviceClass = .interactiveVoice
+        #endif
+        connection = NWConnection(host: host, port: port, using: parameters)
+    }
+    func waitForReady() async throws {
+        try await readiness.wait()
+        guard state.withLock({ $0.ready && !$0.failed && !$0.closed }) else { throw LinkError.transport }
+    }
+    var pending: Int { state.withLock { $0.pending } }
     var failed: Bool { state.withLock { $0.failed } }
+    func beginActivation() { state.withLock { $0.activation.begin() } }
+    func finishActivation(at time: ContinuousClock.Instant) { state.withLock { $0.activation.end(at: time) } }
     var diagnostics: [String: Any] { state.withLock {
-        ["state": $0.phase, "error_family": $0.errorFamily, "error_code": $0.errorCode,
+        ["udp_readiness": "state_callback", "udp_startup": $0.trace.report(),
+         "activation_dtls": $0.activation.report, "state": $0.phase, "error_family": $0.errorFamily, "error_code": $0.errorCode,
          "error_operation": $0.errorOperation, "pending_datagrams": $0.pending,
          "sent_datagrams": $0.sentDatagrams, "received_datagrams": $0.receivedDatagrams, "interface": $0.interface]
     } }
     func setReceiver(_ receiver: @escaping @Sendable (Data) -> Void) { state.withLock { $0.receiver = receiver } }
-    func start() {
+    /// Read only the path supplied with a socket state change.
+    private func trace(_ event: String, path: NWPath?, error: NWError? = nil) {
+        let now = ContinuousClock.now
+        var status = "unknown", reason = "none"
+        if let path {
+            switch path.status {
+            case .satisfied: status = "satisfied"
+            case .requiresConnection: status = "requires_connection"
+            case .unsatisfied:
+                status = "unsatisfied"
+                switch path.unsatisfiedReason {
+                case .notAvailable: reason = "not_available"
+                case .cellularDenied: reason = "cellular_denied"
+                case .wifiDenied: reason = "wifi_denied"
+                case .localNetworkDenied: reason = "local_network_denied"
+                case .vpnInactive: reason = "vpn_inactive"
+                @unknown default: reason = "unknown"
+                }
+            @unknown default: break
+            }
+        }
+        let code: Int?
+        if case .posix(let value) = error { code = Int(value.rawValue) } else { code = nil }
+        state.withLock {
+            $0.trace.record(event, at: now, status: status, reason: reason,
+                            interface: Self.interfaceLabel(path), posix: code)
+        }
+    }
+    func start() -> ContinuousClock.Instant {
         connection.stateUpdateHandler = { [weak self] value in
             switch value {
+            case .preparing: self?.trace("preparing", path: self?.connection.currentPath)
             case .ready:
+                self?.trace("ready", path: self?.connection.currentPath)
                 let interface = self.map { Self.interfaceLabel($0.connection.currentPath) } ?? "unknown"
                 self?.state.withLock { $0.ready = true; $0.phase = "ready"; $0.interface = interface }
-            case .failed(let error): self?.recordError(error, operation: "state")
-            case .waiting(let error): self?.recordError(error, operation: "waiting", terminal: false)
-            case .cancelled: self?.state.withLock { $0.failed = true; $0.phase = "cancelled" }
+                self?.readiness.finish(ready: true)
+            case .failed(let error):
+                self?.trace("failed", path: self?.connection.currentPath, error: error)
+                self?.recordError(error, operation: "state")
+            case .waiting(let error):
+                self?.trace("waiting", path: self?.connection.currentPath, error: error)
+                self?.recordError(error, operation: "waiting", terminal: false)
+            case .cancelled:
+                self?.trace("cancelled", path: nil)
+                self?.state.withLock { $0.failed = true; $0.phase = "cancelled" }
+                self?.readiness.finish(ready: false)
             default: break
             }
         }
+        let instant = ContinuousClock.now
+        state.withLock { $0.trace.record("start", at: instant) }
         connection.start(queue: queue)
         receive()
+        return instant
     }
     func send(_ bytes: consuming [UInt8]) -> Result<Void, WebRTCDatagramSendFailure> {
         guard bytes.count <= 2048 else { return .failure(.datagramTooLarge(actualByteCount: bytes.count, maximumByteCount: 2048)) }
@@ -446,8 +805,15 @@ private final class DatagramWire: Sendable {
             return .success(())
         }
         guard case .success = admission else { return admission }
+        let track = bytes.first == 23 && state.withLock { $0.activation.record(23, outgoing: true) }
         connection.send(content: Data(bytes), completion: .contentProcessed { [weak self] error in
-            self?.state.withLock { $0.pending -= 1; if error == nil { $0.sentDatagrams += 1 } }
+            self?.state.withLock {
+                $0.pending -= 1
+                if error == nil {
+                    $0.sentDatagrams += 1
+                    if track { $0.activation.didProcess() }
+                }
+            }
             if let error { self?.recordError(error, operation: "send") }
         })
         return .success(())
@@ -460,6 +826,7 @@ private final class DatagramWire: Sendable {
             if let data, data.count <= 2048 {
                 let receiver = self.state.withLock { value -> (@Sendable (Data) -> Void)? in
                     value.receivedDatagrams += 1
+                    if data.first == 23 { value.activation.record(23, outgoing: false) }
                     return value.closed ? nil : value.receiver
                 }
                 receiver?(data)
@@ -479,6 +846,7 @@ private final class DatagramWire: Sendable {
     }
     func close() {
         state.withLock { $0.closed = true; $0.receiver = nil }
+        readiness.finish(ready: false)
         connection.cancel()
     }
     private func recordError(_ error: NWError, operation: String, terminal: Bool = true) {
@@ -495,5 +863,6 @@ private final class DatagramWire: Sendable {
             default: $0.errorFamily = "other"
             }
         }
+        if terminal { readiness.finish(ready: false) }
     }
 }

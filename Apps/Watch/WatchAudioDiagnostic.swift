@@ -1,8 +1,11 @@
-#if PERSONAL_DIAGNOSTICS
+#if PERSONAL_DIAGNOSTICS && (DEBUG || targetEnvironment(simulator))
 import SwiftUI
 import AVFAudio
 import Synchronization
 import WatchAudioKit
+#if targetEnvironment(simulator)
+import DotCompanion
+#endif
 
 /// Explicit, foreground-only hardware probe. No credentials, network or audio file.
 @MainActor final class WatchAudioDiagnostic: ObservableObject {
@@ -290,6 +293,34 @@ import WatchAudioKit
     }
 
     #if targetEnvironment(simulator)
+    /// Run both switch positions on the same synthetic warm-to-start gap.
+    /// Loop packets back locally to exercise the watchOS decoder and gate.
+    private func checkStartupSilence(enabled: Bool) throws -> Int {
+        var gate = VoiceMediaGate(live: true), opening = VoiceOpeningBuffer()
+        let codec = try NativeOpusCodec()
+        var sent = 0
+        func step() -> VoiceMediaGate.SilenceStep {
+            gate.startupSilenceStep(enabled: enabled, dialed: true, sent: sent, failed: false)
+        }
+        gate.complete(.transport)
+        gate.submittedBootstrap(for: "live_simulator")
+        guard step() == .skip else { throw ProbeError.format }
+        _ = gate.receive(["type": "session.warmed", "session_id": "live_simulator"])
+        for _ in 0..<50 {
+            guard !gate.canSend, step() != .skip else { throw ProbeError.format }
+            if step() == .send {
+                let samples = try codec.decode(OpusLeadIn.silence)
+                opening.append(samples, received: .now, decoded: .now, authorized: false, trim: true)
+                sent += 1
+            }
+        }
+        _ = gate.receive(["type": "session.started", "session": ["id": "live_simulator"]])
+        guard gate.canSend, step() == .skip, opening.queuedFrames == 0,
+              opening.beforeSignal.signalFrames == 0, sent == (enabled ? 50 : 0),
+              !enabled || opening.beforeFrames >= 47_000 else { throw ProbeError.format }
+        return sent
+    }
+
     /// Headless simulator preflight. Uses a generated sine wave; no permission,
     /// audio session, engine, speaker, microphone, network or account is opened.
     func runSimulatorCheck() async {
@@ -317,6 +348,8 @@ import WatchAudioKit
             report["encoded_packets"] = result.packets
             report["decoded_frames"] = result.buffer.frameLength
             report["signal_present"] = result.signalPresent
+            report["synthetic_silence_on_packets"] = try checkStartupSilence(enabled: true)
+            report["synthetic_silence_off_packets"] = try checkStartupSilence(enabled: false)
             report["passed"] = callback.backgroundInvocation && samples.count == 48_000 && result.packets >= 49 && result.signalPresent
             message = "模拟器音频测试已完成。"
         } catch {

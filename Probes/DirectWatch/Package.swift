@@ -19,6 +19,8 @@ let package = Package(
         .executableTarget(name: "WatchLinkProbe", dependencies: [
             "DirectWatchLink", .product(name: "DotCore", package: "dot_watch"),
         ]),
-        .testTarget(name: "DirectWatchLinkTests", dependencies: ["DirectWatchLink"]),
+        .testTarget(name: "DirectWatchLinkTests", dependencies: [
+            "DirectWatchLink", .product(name: "WatchWebRTC", package: "WatchWebRTC"),
+        ]),
     ]
 )

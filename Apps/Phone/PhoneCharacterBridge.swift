@@ -10,6 +10,29 @@ import DotCompanion
     var onVoiceControl: ((VoiceControl, VoiceControlReply) -> Void)?
     var onPrivateWatchControl: ((PrivateWatchMessage, PrivateWatchReply) -> Void)?
     var currentPairing: CharacterPairing? { store?.current }
+    private var pendingHint: (grant: PrivateWatchGrant, data: Data, expires: ContinuousClock.Instant)?
+    var onHintPublication: ((String) -> Void)?
+
+    func publishHint(_ hint: PrivateWatchPush, for grant: PrivateWatchGrant) throws {
+        let data = try JSONEncoder().encode(hint)
+        guard data.count <= 2048, grant.owner == .watch, let pairing = currentPairing,
+              VoiceControl.pairingMatches(grant.pairing, pairing) else { throw PrivateWatchError.stale }
+        pendingHint = (grant, data, .now.advanced(by: .seconds(300)))
+        onHintPublication?("pending")
+        flushHint()
+    }
+
+    func clearHint() {
+        pendingHint = nil
+        flushHint()
+    }
+
+    private func flushHint() {
+        guard session.activationState == .activated, session.isPaired, session.isWatchAppInstalled,
+              let state = currentPairing else { return }
+        do { try sendContext(state, encoded: state.encoded()) }
+        catch { onHintPublication?("context_failed") }
+    }
     #endif
     private var store: PairingPublicationStore?
     private let outbox = URL.applicationSupportDirectory.appendingPathComponent("WatchOutbox", isDirectory: true)
@@ -45,6 +68,26 @@ import DotCompanion
         flush()
     }
 
+    private func sendContext(_ state: CharacterPairing, encoded: Data) throws {
+        var context = ["dot-character-state": encoded]
+        #if PERSONAL_DIAGNOSTICS
+        if let hint = pendingHint, hint.expires > .now,
+           VoiceControl.pairingMatches(hint.grant.pairing, state),
+           (try? PrivateWatchKeychain.record()?.grant) == hint.grant {
+            context[PrivateWatchPush.contextKey] = hint.data
+        } else { pendingHint = nil }
+        #endif
+        try session.updateApplicationContext(context)
+        #if PERSONAL_DIAGNOSTICS
+        if let data = context[PrivateWatchPush.contextKey] {
+            if session.isReachable {
+                session.sendMessageData(PrivateWatchPush.prefix + data, replyHandler: nil, errorHandler: nil)
+            }
+            onHintPublication?(session.isReachable ? "context_and_message" : "context_queued")
+        }
+        #endif
+    }
+
     private func flush() {
         guard session.activationState == .activated else { return }
         guard session.isPaired else { onStatus?("请先将 Apple Watch 与 iPhone 配对，再同步 Dot。"); return }
@@ -57,7 +100,7 @@ import DotCompanion
             for transfer in session.outstandingFileTransfers where transfer.file.metadata?["dot-character"] as? Int == 1 && transfer.file.metadata?["dot-character-state"] as? Data != encoded {
                 transfer.cancel()
             }
-            try session.updateApplicationContext(["dot-character-state": encoded])
+            try sendContext(state, encoded: encoded)
             if session.isReachable { session.sendMessageData(encoded, replyHandler: nil, errorHandler: nil) }
             guard let appearance = state.appearance else {
                 onStatus?("手表将在下次连接时退出登录。"); return

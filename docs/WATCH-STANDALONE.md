@@ -1,10 +1,31 @@
-# Watch-owned Dot voice: private builds 4–5
+# Watch-owned Dot voice: private builds through 14
 
 The phone is used for Safari sign-in, account verification, initial credential
 sync and character updates. The Watch now owns Dot discovery, conversation
-verification, authenticated voice creation/attach/stop, and direct SRTP/Opus
+verification, authenticated voice signaling and direct SRTP/Opus
 audio. Active voice does not send phone heartbeats or require a phone reply.
 The existing Dot and its server-selected context/capabilities are preserved.
+
+Build 14 defaults to the experimental Edge route on the private Watch.
+The Edge switch restores the original route when turned off. Explicit preparation
+requests a ticket and waits for a separate dial tap before starting CallKit,
+opening audio or activating ICE. The direct dial button does both steps.
+Build 13 connects fresh direct tickets immediately. Explicitly prepared calls
+can overlap the original ICE handshake and a refresh with a separate offer.
+The Watch sends one Dot bootstrap on the selected data channel. Audio waits
+for matching warm and start events for the refreshed call. User hangup sends
+a separate notification before transport shutdown. HTTP STOP still determines
+server release. The first STOP can reuse the Watch HTTP pool. One isolated
+retry is available for a timeout, lost connection or failed connection to the host.
+The phone keeps its original voice route. See [Watch latency](WATCH-LATENCY.md)
+for the two-call test, timing origins and service results.
+
+Build 14 bounds each Watch identity read to four seconds. A transient
+failure can trigger one new read on a separate connection. Edge mode can
+prepare an existing verified personal room while the app is in the foreground.
+This optional POST cannot open a microphone or create a voice call. The Watch
+does not request message history or create rooms. See [Watch latency](WATCH-LATENCY.md)
+for the arrival, decoding and playback measurements and the synthetic audio test.
 
 ## Setup and renewal
 
@@ -33,6 +54,19 @@ recipient public key, account/Dot character pairing and ownership generation.
 No plaintext bearer is written to a file, application context or background file
 transfer. Passwords and refresh tokens never enter this protocol.
 
+Build 9 optionally includes a separately encrypted thread identifier on the
+same sign-in reply. The phone requires a matching account, access token and
+Dot verified in the last five minutes. The extra field is bound to the grant
+and credential ciphertext. Only the credential enters the Keychain. The Watch
+can use the thread identifier for five minutes to overlap two read-only checks.
+It still validates the current primary Dot and thread before allocation. Older
+clients can exchange credentials without this field.
+
+Build 13 can ask a reachable phone for an encrypted thread hint during
+foreground discovery. This read-only reply contains no credential, changes no
+ownership and is bound to the request ID, current grant and matching token.
+The Watch does not wait for the phone when its own discovery finishes first.
+
 Credentials and the private pairing key use `AfterFirstUnlockThisDeviceOnly`,
 with Keychain synchronization disabled. A device must be unlocked once after
 restart; the items do not migrate to another device. The Watch validates the
@@ -49,8 +83,11 @@ Watch conversation can start without the phone. Duplicate and old generations
 cannot undo an acknowledged revocation.
 
 To start on iPhone/CarPlay, the phone requests revocation. The Watch first closes
-local capture/playback/transport, awaits any in-flight allocation and confirms
-server stop, then deletes its cached token and persists a revocation tombstone.
+local capture/playback/transport, awaits any in-flight allocation and resolves
+the STOP target, then deletes its cached token and persists a revocation tombstone.
+The live route distinguishes a 200/204 acknowledgement from a specific 404
+reporting a missing call or expired route. The latter ends local ownership
+without recording a confirmed server shutdown. Other live errors retain ownership.
 Only its positive acknowledgement permits phone voice. A timeout, inaccessible
 Keychain or failed stop blocks handover. Open the Watch app and retry; explicit
 **Sync Watch sign-in** delegates permission back to the Watch. Automatic character

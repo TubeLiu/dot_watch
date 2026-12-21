@@ -62,11 +62,13 @@ struct PhoneView: View {
                 }.controlSize(.large)
             }
             if model.personalBuild {
+                #if DEBUG
                 ShareLink(item: model.diagnosticsURL) { Label("分享诊断信息", systemImage: "square.and.arrow.up") }
                     .font(.footnote)
+                #endif
                 Text(model.watchStatus).font(.footnote).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
-                Text("个人诊断版 · \(model.buildLabel)").font(.caption2).foregroundStyle(.tertiary)
+                Text("个人版 · \(model.buildLabel)").font(.caption2).foregroundStyle(.tertiary)
             }
         }
         .padding(28)
